@@ -2515,9 +2515,9 @@ amdgpu_vm_get_task_info_vm(struct amdgpu_vm *vm)
 {
 	struct amdgpu_task_info *ti = NULL;
 
-	if (vm) {
-		ti = vm->task_info;
-		kref_get(&vm->task_info->refcount);
+	if (vm && vm->task_info) {
+		if (kref_get_unless_zero(&vm->task_info->refcount))
+			ti = vm->task_info;
 	}
 
 	return ti;

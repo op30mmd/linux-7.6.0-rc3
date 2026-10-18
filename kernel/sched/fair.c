@@ -85,7 +85,11 @@ unsigned int sysctl_sched_tunable_scaling = SCHED_TUNABLESCALING_LOG;
 unsigned int sysctl_sched_base_slice			= 700000ULL;
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
 
-__read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
+/* Tuned for i5-4590 (4C/4T Haswell, shared 6MB L3, no SMT):
+ * migration is cheap, so 200us (vs 500us server default) improves
+ * load-balancing of bursty desktop tasks (Firefox/GNOME) with
+ * negligible cache-miss cost. */
+__read_mostly unsigned int sysctl_sched_migration_cost	= 200000UL;
 
 static int __init setup_sched_thermal_decay_shift(char *str)
 {
@@ -6521,6 +6525,9 @@ pick_next_entity(struct rq *rq, bool protect)
 	struct sched_entity *se;
 
 	se = pick_eevdf(cfs_rq, protect);
+	if (!se)
+		return NULL;
+
 	if (se->sched_delayed) {
 		__dequeue_task(rq, task_of(se), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*
@@ -9975,13 +9982,6 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 		goto update;
 
 	/*
-	 * Do not preempt for tasks that are sched_delayed as it would violate
-	 * EEVDF to forcibly queue an ineligible task.
-	 */
-	if (pse->sched_delayed)
-		goto update;
-
-	/*
 	 * If @p has a shorter slice than current and @p is eligible, override
 	 * current's slice protection in order to allow preemption.
 	 */
@@ -9991,10 +9991,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 	}
 
 	/*
-	 * Ignore wakee preemption on WF_FORK as it is less likely that
-	 * there is shared data as exec often follow fork.
+	 * Do not preempt for tasks that are sched_delayed as it would violate
+	 * EEVDF to forcibly queue an ineligible task.
 	 */
-	if (wake_flags & WF_FORK)
+	if ((wake_flags & WF_FORK) || pse->sched_delayed)
 		goto update;
 
 	/* Prefer picking wakee soon if appropriate. */
@@ -10163,6 +10163,7 @@ static void yield_task_fair(struct rq *rq)
 		return;
 
 	clear_buddies(cfs_rq, se);
+	cancel_protect_slice(se);
 
 	update_rq_clock(rq);
 	/*
@@ -10177,16 +10178,17 @@ static void yield_task_fair(struct rq *rq)
 	rq_clock_skip_update(rq);
 
 	/*
-	 * Forfeit the remaining vruntime, only if the entity is eligible. This
-	 * condition is necessary because in core scheduling we prefer to run
-	 * ineligible tasks rather than force idling. If this happens we may
-	 * end up in a loop where the core scheduler picks the yielding task,
-	 * which yields immediately again; without the condition the vruntime
-	 * ends up quickly running away.
+	 * Forfeit the remaining vruntime.
+	 * If eligible, push vruntime to deadline and advance deadline.
+	 * If ineligible, advance deadline by at least a slice so that
+	 * sched_yield() actually yields to other runnable tasks instead of
+	 * immediately re-executing in a tight spinloop.
 	 */
 	if (entity_eligible(cfs_rq, se)) {
 		se->vruntime = se->deadline;
 		update_deadline(cfs_rq, se);
+	} else {
+		se->deadline += calc_delta_fair(se->slice, se);
 	}
 }
 

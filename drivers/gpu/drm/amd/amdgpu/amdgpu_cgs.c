@@ -250,6 +250,62 @@ static int amdgpu_cgs_get_firmware_info(struct cgs_device *cgs_device,
 
 		if (!adev->pm.fw) {
 			switch (adev->asic_type) {
+			/* SI: same device/revision quirks as legacy
+			 * si_dpm_init_microcode() so PowerPlay picks the
+			 * identical SMC image.
+			 */
+			case CHIP_TAHITI:
+				fw_name = "tahiti_smc.bin";
+				break;
+			case CHIP_PITCAIRN:
+				if ((adev->pdev->revision == 0x81) &&
+				    ((adev->pdev->device == 0x6810) ||
+				     (adev->pdev->device == 0x6811)))
+					fw_name = "pitcairn_k_smc.bin";
+				else
+					fw_name = "pitcairn_smc.bin";
+				break;
+			case CHIP_VERDE:
+				if (((adev->pdev->device == 0x6820) &&
+				     ((adev->pdev->revision == 0x81) ||
+				      (adev->pdev->revision == 0x83))) ||
+				    ((adev->pdev->device == 0x6821) &&
+				     ((adev->pdev->revision == 0x83) ||
+				      (adev->pdev->revision == 0x87))) ||
+				    ((adev->pdev->revision == 0x87) &&
+				     ((adev->pdev->device == 0x6823) ||
+				      (adev->pdev->device == 0x682b))))
+					fw_name = "verde_k_smc.bin";
+				else
+					fw_name = "verde_smc.bin";
+				break;
+			case CHIP_OLAND:
+				if (((adev->pdev->revision == 0x81) &&
+				     ((adev->pdev->device == 0x6600) ||
+				      (adev->pdev->device == 0x6604) ||
+				      (adev->pdev->device == 0x6605) ||
+				      (adev->pdev->device == 0x6610))) ||
+				    ((adev->pdev->revision == 0x83) &&
+				     (adev->pdev->device == 0x6610)))
+					fw_name = "oland_k_smc.bin";
+				else
+					fw_name = "oland_smc.bin";
+				break;
+			case CHIP_HAINAN:
+				if (((adev->pdev->revision == 0x81) &&
+				     (adev->pdev->device == 0x6660)) ||
+				    ((adev->pdev->revision == 0x83) &&
+				     ((adev->pdev->device == 0x6660) ||
+				      (adev->pdev->device == 0x6663) ||
+				      (adev->pdev->device == 0x6665) ||
+				      (adev->pdev->device == 0x6667))))
+					fw_name = "hainan_k_smc.bin";
+				else if ((adev->pdev->revision == 0xc3) &&
+					 (adev->pdev->device == 0x6665))
+					fw_name = "banks_k_2_smc.bin";
+				else
+					fw_name = "hainan_smc.bin";
+				break;
 			case CHIP_BONAIRE:
 				if ((adev->pdev->revision == 0x80) ||
 					(adev->pdev->revision == 0x81) ||

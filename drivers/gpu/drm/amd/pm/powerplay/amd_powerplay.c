@@ -246,6 +246,23 @@ static bool pp_is_idle(struct amdgpu_ip_block *ip_block)
 	return false;
 }
 
+static void pp_dump_ip_state(struct amdgpu_ip_block *ip_block)
+{
+	struct pp_hwmgr *hwmgr = ip_block->adev->powerplay.pp_handle;
+
+	if (hwmgr && hwmgr->hwmgr_func && hwmgr->hwmgr_func->dump_state)
+		hwmgr->hwmgr_func->dump_state(hwmgr);
+}
+
+static void pp_print_ip_state(struct amdgpu_ip_block *ip_block,
+			      struct drm_printer *p)
+{
+	struct pp_hwmgr *hwmgr = ip_block->adev->powerplay.pp_handle;
+
+	if (hwmgr && hwmgr->hwmgr_func && hwmgr->hwmgr_func->print_state)
+		hwmgr->hwmgr_func->print_state(hwmgr, p);
+}
+
 static int pp_set_powergating_state(struct amdgpu_ip_block *ip_block,
 				    enum amd_powergating_state state)
 {
@@ -289,6 +306,8 @@ static const struct amd_ip_funcs pp_ip_funcs = {
 	.is_idle = pp_is_idle,
 	.set_clockgating_state = pp_set_clockgating_state,
 	.set_powergating_state = pp_set_powergating_state,
+	.dump_ip_state = pp_dump_ip_state,
+	.print_ip_state = pp_print_ip_state,
 };
 
 const struct amdgpu_ip_block_version pp_smu_ip_block =
@@ -942,6 +961,7 @@ static int pp_set_power_limit(void *handle, uint32_t limit_type, uint32_t limit)
 {
 	struct pp_hwmgr *hwmgr = handle;
 	uint32_t max_power_limit;
+	int ret;
 
 	if (!hwmgr || !hwmgr->pm_en)
 		return -EINVAL;
@@ -956,14 +976,16 @@ static int pp_set_power_limit(void *handle, uint32_t limit_type, uint32_t limit)
 
 	max_power_limit = hwmgr->default_power_limit;
 	if (hwmgr->od_enabled) {
-		max_power_limit *= (100 + hwmgr->platform_descriptor.TDPODLimit);
-		max_power_limit /= 100;
+		max_power_limit = DIV_ROUND_CLOSEST(max_power_limit *
+			(100 + hwmgr->platform_descriptor.TDPODLimit), 100);
 	}
 
 	if (limit > max_power_limit)
 		return -EINVAL;
 
-	hwmgr->hwmgr_func->set_power_limit(hwmgr, limit);
+	ret = hwmgr->hwmgr_func->set_power_limit(hwmgr, limit);
+	if (ret)
+		return ret;
 	hwmgr->power_limit = limit;
 	return 0;
 }
@@ -978,7 +1000,16 @@ static int pp_get_power_limit(void *handle, uint32_t *limit,
 	if (!hwmgr || !hwmgr->pm_en || !limit)
 		return -EINVAL;
 
-	if (power_type != PP_PWR_TYPE_SUSTAINED)
+	/* SI SMC6 has a single TDP limit; expose it under both SUSTAINED
+	 * (power1_*) and FAST (power2_*) so Oland power2_* hwmon wires to
+	 * the real limit instead of staying hidden. Newer ASICs keep
+	 * FAST gated to their own backends.
+	 */
+	if (power_type == PP_PWR_TYPE_FAST &&
+	    hwmgr->chip_family != AMDGPU_FAMILY_SI)
+		return -EOPNOTSUPP;
+	if (power_type != PP_PWR_TYPE_SUSTAINED &&
+	    power_type != PP_PWR_TYPE_FAST)
 		return -EOPNOTSUPP;
 
 	switch (pp_limit_level) {
@@ -991,12 +1022,13 @@ static int pp_get_power_limit(void *handle, uint32_t *limit,
 		case PP_PWR_LIMIT_MAX:
 			*limit = hwmgr->default_power_limit;
 			if (hwmgr->od_enabled) {
-				*limit *= (100 + hwmgr->platform_descriptor.TDPODLimit);
-				*limit /= 100;
+				*limit = DIV_ROUND_CLOSEST(*limit *
+					(100 + hwmgr->platform_descriptor.TDPODLimit), 100);
 			}
 			break;
 		case PP_PWR_LIMIT_MIN:
-			*limit = 0;
+			*limit = (hwmgr->chip_id == CHIP_OLAND) ?
+				hwmgr->default_power_limit : 0;
 			break;
 		default:
 			ret = -EOPNOTSUPP;
