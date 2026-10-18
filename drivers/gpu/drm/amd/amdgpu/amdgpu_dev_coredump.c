@@ -421,10 +421,16 @@ amdgpu_devcoredump_format(char *buffer, size_t count, struct amdgpu_coredump_inf
 
 	/* Add page fault information */
 	fault_info = &coredump->adev->vm_manager.fault_info;
-	drm_printf(&p, "\n[%s] Page fault observed\n",
-		   fault_info->vmhub ? "mmhub" : "gfxhub");
-	drm_printf(&p, "Faulty page starting at address: 0x%016llx\n", fault_info->addr);
-	drm_printf(&p, "Protection fault status register: 0x%x\n\n", fault_info->status);
+	dev_dbg(coredump->adev->dev, "devcoredump: page fault status=0x%x addr=0x%llx\n",
+		fault_info->status, fault_info->addr);
+	if (fault_info->status) {
+		drm_printf(&p, "\n[%s] Page fault observed\n",
+			   fault_info->vmhub ? "mmhub" : "gfxhub");
+		drm_printf(&p, "Faulty page starting at address: 0x%016llx\n", fault_info->addr);
+		drm_printf(&p, "Protection fault status register: 0x%x\n\n", fault_info->status);
+	} else {
+		drm_printf(&p, "\nNo GPU page fault observed\n\n");
+	}
 
 	/* dump the ip state for each ip */
 	drm_printf(&p, "IP Dump\n");

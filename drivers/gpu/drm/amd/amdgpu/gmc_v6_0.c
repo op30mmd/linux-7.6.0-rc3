@@ -263,6 +263,13 @@ static void gmc_v6_0_mc_program(struct amdgpu_device *adev)
 	WREG32(mmMC_VM_AGP_TOP, adev->gmc.agp_end >> 22);
 	WREG32(mmMC_VM_AGP_BOT, adev->gmc.agp_start >> 22);
 
+	/* HDP Host Data Path non-surface aperture programming */
+	WREG32(mmHDP_NONSURFACE_BASE, (adev->gmc.vram_start >> 8));
+	WREG32(mmHDP_NONSURFACE_INFO, (2 << 7) | (1 << 30));
+	WREG32(mmHDP_NONSURFACE_SIZE, 0x3FFFFFFF);
+	dev_info(adev->dev, "gmc_v6_0: HDP non-surface base set to 0x%llx (vram_start=0x%llx)\n",
+		 (u64)(adev->gmc.vram_start >> 8), adev->gmc.vram_start);
+
 	if (gmc_v6_0_wait_for_idle(ip_block))
 		dev_warn(adev->dev, "Wait for MC idle timedout !\n");
 }

@@ -29,6 +29,9 @@
 
 #include "oss/oss_1_0_d.h"
 #include "oss/oss_1_0_sh_mask.h"
+#include "bif/bif_3_0_d.h"
+#include "gmc/gmc_6_0_d.h"
+
 const u32 sdma_offsets[SDMA_MAX_INSTANCE] =
 {
 	DMA0_REGISTER_OFFSET,
@@ -440,6 +443,12 @@ static void si_dma_ring_emit_pipeline_sync(struct amdgpu_ring *ring)
 	amdgpu_ring_write(ring, (3 << 28) | 0x20); /* func(equal) | poll interval */
 }
 
+static void si_dma_ring_emit_hdp_flush(struct amdgpu_ring *ring)
+{
+	pr_debug_ratelimited("si_dma: emitting HDP coherency flush on ring %s\n", ring->name);
+	amdgpu_ring_emit_wreg(ring, mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+}
+
 /**
  * si_dma_ring_emit_vm_flush - cik vm flush using sDMA
  *
@@ -453,11 +462,20 @@ static void si_dma_ring_emit_pipeline_sync(struct amdgpu_ring *ring)
 static void si_dma_ring_emit_vm_flush(struct amdgpu_ring *ring,
 				      unsigned vmid, uint64_t pd_addr)
 {
+	pr_debug_ratelimited("si_dma: emit vm flush vmid=%u pd_addr=0x%llx on ring %s\n",
+			     vmid, pd_addr, ring->name);
+
+	/* Flush HDP memory coherency before invalidating TLB */
+	amdgpu_ring_emit_wreg(ring, mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+
 	amdgpu_gmc_emit_flush_gpu_tlb(ring, vmid, pd_addr);
 
-	/* wait for invalidate to complete */
+	/* wait for invalidate to complete: POLL_REG_MEM expects a byte
+	 * register address (mmVM_INVALIDATE_REQUEST << 2) to read-after-write
+	 * and flush posted SRBM writes.
+	 */
 	amdgpu_ring_write(ring, DMA_PACKET(DMA_PACKET_POLL_REG_MEM, 0, 0, 0, 0));
-	amdgpu_ring_write(ring, VM_INVALIDATE_REQUEST);
+	amdgpu_ring_write(ring, mmVM_INVALIDATE_REQUEST << 2);
 	amdgpu_ring_write(ring, 0xff << 16); /* retry */
 	amdgpu_ring_write(ring, 1 << vmid); /* mask */
 	amdgpu_ring_write(ring, 0); /* value */
@@ -594,9 +612,36 @@ static int si_dma_wait_for_idle(struct amdgpu_ip_block *ip_block)
 	return -ETIMEDOUT;
 }
 
+/* SRBM_SOFT_RESET SDMA bits (absent from oss_1_0_sh_mask.h; match SI/CIK spec) */
+#ifndef SRBM_SOFT_RESET__SOFT_RESET_DMA_MASK
+#define SRBM_SOFT_RESET__SOFT_RESET_DMA_MASK	0x00100000L
+#define SRBM_SOFT_RESET__SOFT_RESET_DMA1_MASK	0x00000040L
+#endif
+
 static int si_dma_soft_reset(struct amdgpu_ip_block *ip_block)
 {
-	drm_info(adev_to_drm(ip_block->adev), "si_dma_soft_reset --- not implemented !!!!!!!\n");
+	struct amdgpu_device *adev = ip_block->adev;
+	u32 srbm_soft_reset = 0;
+	u32 tmp;
+
+	tmp = RREG32(mmSRBM_STATUS2);
+	if (tmp & SRBM_STATUS2__DMA_BUSY_MASK)
+		srbm_soft_reset |= SRBM_SOFT_RESET__SOFT_RESET_DMA_MASK;
+	if (tmp & SRBM_STATUS2__DMA1_BUSY_MASK)
+		srbm_soft_reset |= SRBM_SOFT_RESET__SOFT_RESET_DMA1_MASK;
+
+	if (srbm_soft_reset) {
+		si_dma_stop(adev);
+
+		tmp = RREG32(mmSRBM_SOFT_RESET) | srbm_soft_reset;
+		WREG32(mmSRBM_SOFT_RESET, tmp);
+		tmp = RREG32(mmSRBM_SOFT_RESET);
+		udelay(50);
+		tmp &= ~srbm_soft_reset;
+		WREG32(mmSRBM_SOFT_RESET, tmp);
+		tmp = RREG32(mmSRBM_SOFT_RESET);
+	}
+
 	return 0;
 }
 
@@ -660,44 +705,48 @@ static int si_dma_process_trap_irq(struct amdgpu_device *adev,
 static int si_dma_set_clockgating_state(struct amdgpu_ip_block *ip_block,
 					  enum amd_clockgating_state state)
 {
-	u32 orig, data, offset;
-	int i;
+	u32 pwr_orig, pwr_data, clk_orig, clk_data, reg_off;
+	int inst;
 	bool enable;
 	struct amdgpu_device *adev = ip_block->adev;
 
 	enable = (state == AMD_CG_STATE_GATE);
 
-	if (enable && (adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG)) {
-		for (i = 0; i < adev->sdma.num_instances; i++) {
-			if (i == 0)
-				offset = DMA0_REGISTER_OFFSET;
-			else
-				offset = DMA1_REGISTER_OFFSET;
-			orig = data = RREG32(mmDMA_POWER_CNTL + offset);
-			data &= ~DMA_POWER_CNTL__MEM_POWER_OVERRIDE_MASK;
-			if (data != orig)
-				WREG32(mmDMA_POWER_CNTL + offset, data);
-			WREG32(mmDMA_CLK_CTRL + offset, 0x00000100);
-		}
-	} else {
-		for (i = 0; i < adev->sdma.num_instances; i++) {
-			if (i == 0)
-				offset = DMA0_REGISTER_OFFSET;
-			else
-				offset = DMA1_REGISTER_OFFSET;
-			orig = data = RREG32(mmDMA_POWER_CNTL + offset);
-			data |= DMA_POWER_CNTL__MEM_POWER_OVERRIDE_MASK;
-			if (data != orig)
-				WREG32(mmDMA_POWER_CNTL + offset, data);
+	for (inst = 0; inst < adev->sdma.num_instances; inst++) {
+		reg_off = (inst == 0) ? DMA0_REGISTER_OFFSET :
+					DMA1_REGISTER_OFFSET;
 
-			orig = data = RREG32(mmDMA_CLK_CTRL + offset);
-			data = 0xff000000;
-			if (data != orig)
-				WREG32(mmDMA_CLK_CTRL + offset, data);
-		}
+		pwr_orig = pwr_data = RREG32(mmDMA_POWER_CNTL + reg_off);
+		if (enable && (adev->cg_flags & AMD_CG_SUPPORT_SDMA_LS))
+			pwr_data &= ~DMA_POWER_CNTL__MEM_POWER_OVERRIDE_MASK;
+		else
+			pwr_data |= DMA_POWER_CNTL__MEM_POWER_OVERRIDE_MASK;
+		if (pwr_data != pwr_orig)
+			WREG32(mmDMA_POWER_CNTL + reg_off, pwr_data);
+
+		clk_orig = RREG32(mmDMA_CLK_CTRL + reg_off);
+		clk_data = (enable && (adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG)) ?
+			   0x00000100 : 0xff000000;
+		if (clk_data != clk_orig)
+			WREG32(mmDMA_CLK_CTRL + reg_off, clk_data);
 	}
 
 	return 0;
+}
+
+static void si_dma_get_clockgating_state(struct amdgpu_ip_block *ip_block,
+					 u64 *flags)
+{
+	struct amdgpu_device *adev = ip_block->adev;
+	u32 data;
+
+	data = RREG32(mmDMA_CLK_CTRL + DMA0_REGISTER_OFFSET);
+	if (!(data & 0xff000000))
+		*flags |= AMD_CG_SUPPORT_SDMA_MGCG;
+
+	data = RREG32(mmDMA_POWER_CNTL + DMA0_REGISTER_OFFSET);
+	if (!(data & DMA_POWER_CNTL__MEM_POWER_OVERRIDE_MASK))
+		*flags |= AMD_CG_SUPPORT_SDMA_LS;
 }
 
 static int si_dma_set_powergating_state(struct amdgpu_ip_block *ip_block,
@@ -729,6 +778,7 @@ static const struct amd_ip_funcs si_dma_ip_funcs = {
 	.wait_for_idle = si_dma_wait_for_idle,
 	.soft_reset = si_dma_soft_reset,
 	.set_clockgating_state = si_dma_set_clockgating_state,
+	.get_clockgating_state = si_dma_get_clockgating_state,
 	.set_powergating_state = si_dma_set_powergating_state,
 };
 
@@ -743,13 +793,14 @@ static const struct amdgpu_ring_funcs si_dma_ring_funcs = {
 	.emit_frame_size =
 		3 + 3 + /* hdp flush / invalidate */
 		6 + /* si_dma_ring_emit_pipeline_sync */
-		SI_FLUSH_GPU_TLB_NUM_WREG * 3 + 6 + /* si_dma_ring_emit_vm_flush */
+		SI_FLUSH_GPU_TLB_NUM_WREG * 3 + 6 + 3 + /* si_dma_ring_emit_vm_flush (inc hdp flush) */
 		9 + 9 + 9, /* si_dma_ring_emit_fence x3 for user fence, vm fence */
 	.emit_ib_size = 7 + 3, /* si_dma_ring_emit_ib */
 	.emit_ib = si_dma_ring_emit_ib,
 	.emit_fence = si_dma_ring_emit_fence,
 	.emit_pipeline_sync = si_dma_ring_emit_pipeline_sync,
 	.emit_vm_flush = si_dma_ring_emit_vm_flush,
+	.emit_hdp_flush = si_dma_ring_emit_hdp_flush,
 	.test_ring = si_dma_ring_test_ring,
 	.test_ib = si_dma_ring_test_ib,
 	.insert_nop = amdgpu_ring_insert_nop,
@@ -818,11 +869,13 @@ static void si_dma_emit_fill_buffer(struct amdgpu_ib *ib,
 				       uint64_t dst_offset,
 				       uint32_t byte_count)
 {
+	pr_debug_ratelimited("si_dma: emit fill dst=0x%llx size=%u val=0x%x\n",
+			     dst_offset, byte_count, src_data);
 	ib->ptr[ib->length_dw++] = DMA_PACKET(DMA_PACKET_CONSTANT_FILL,
 					      0, 0, 0, byte_count / 4);
 	ib->ptr[ib->length_dw++] = lower_32_bits(dst_offset);
 	ib->ptr[ib->length_dw++] = src_data;
-	ib->ptr[ib->length_dw++] = upper_32_bits(dst_offset) << 16;
+	ib->ptr[ib->length_dw++] = (upper_32_bits(dst_offset) & 0xff) << 16;
 }
 
 

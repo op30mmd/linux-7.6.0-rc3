@@ -1,202 +1,97 @@
 #!/usr/bin/make -f
-#
-# $(DEBIAN)/rules for Ubuntu linux
-#
-# Use this however you want, just give credit where credit is due.
-#
-# Copyright (c) 2007 Ben Collins <bcollins@ubuntu.com>
-#
+# SPDX-License-Identifier: GPL-2.0-only
 
-# Do not use make's built-in rules and variables
-# (this increases performance and avoids hard-to-debug behaviour)
-MAKEFLAGS += -rR
-
-# Allow to run debian/rules directly without root
+# in case debian/rules is executed directly
 export DEB_RULES_REQUIRES_ROOT := no
 
-.NOTPARALLEL:
+include debian/rules.vars
 
-DEBIAN=$(shell awk -F= '($$1 == "DEBIAN") { print $$2 }' <debian/debian.env)
-
-# dpkg-buildpackage passes options that are incomptatible
-# with the kernel build.
-unexport CFLAGS
-unexport LDFLAGS
-
-export LC_ALL=C
-export SHELL=/bin/bash -e
-
-# Temporary workaround to fix build issues if only python2 runtime is installed
-# (without python3-dev).
-export PYTHON=python3
-
-# Common variables for all architectures
-include debian/rules.d/0-common-vars.mk
-
-# Pull in some arch specific stuff
--include $(DEBIAN)/rules.d/$(arch).mk
-
-# Pull in some branch specific stuff
--include $(DEBIAN)/rules.d/hooks.mk
-
-# Maintainer targets
-include debian/rules.d/1-maintainer.mk
-
-do_linux_tools=$(sort $(filter-out false,$(do_tools_usbip) $(do_tools_cpupower) $(do_tools_perf) $(do_tools_bpftool) $(do_tools_x86)))
-do_cloud_tools=$(sort $(filter-out false,$(do_tools_hyperv)))
-do_tools_perf_jvmti?=false
-do_tools_perf_python?=false
-
-# Indep tools packages may only be built for the main linux source package
-ifeq ($(DEB_SOURCE),linux)
-	do_tools_common = true
-	do_tools_host = true
+ifneq (,$(filter-out parallel=1,$(filter parallel=%,$(DEB_BUILD_OPTIONS))))
+    NUMJOBS = $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+    MAKEFLAGS += -j$(NUMJOBS)
 endif
 
-# The unversioned and unflavoured bpftools and linux-perf packages should only be built for the
-# linux source package.
-ifneq ($(DEB_SOURCE),linux)
-	do_tools_bpftool = false
-	do_tools_perf = false
+# When KBUILD_VERBOSE is undefined (presumably you are directly working with
+# the debianized tree), show verbose logs unless DEB_BUILD_OPTION=terse is set.
+ifeq ($(origin KBUILD_VERBOSE),undefined)
+    ifeq (,$(filter terse,$(DEB_BUILD_OPTIONS)))
+        export KBUILD_VERBOSE := 1
+    else
+        Q := @
+    endif
 endif
 
-# The linux-source package may only be built for the linux source package
-# We need to explicitly turn this off here to override any (incorrect)
-# statement in any of the above included makefile snippets
-ifneq ($(DEB_SOURCE),linux)
-	do_source_package = false
-endif
+revision = $(shell dpkg-parsechangelog -S Version | sed -n 's/.*-//p')
+CROSS_COMPILE ?= $(filter-out $(DEB_BUILD_GNU_TYPE)-, $(DEB_HOST_GNU_TYPE)-)
+make-opts = ARCH=$(ARCH) KERNELRELEASE=$(KERNELRELEASE) \
+    $(addprefix KBUILD_BUILD_VERSION=,$(revision)) \
+    $(addprefix CROSS_COMPILE=,$(CROSS_COMPILE))
 
-# Default settings for DKMS modules.
-$(foreach _m,$(all_dkms_modules), \
-  $(eval do_$(_m) ?= $(if $(filter $(_m),$(filter-out $(dkms_exclude),$(dkms_include) $(subst any,$(_m),$(subst $(arch),$(_m),$(dkms_$(_m)_archs))))),true,false)) \
-)
+binary-targets := $(addprefix binary-, image image-dbg headers libc-dev)
 
-# Are any of the kernel signing options enabled.
-any_signed=$(sort $(filter-out false,$(uefi_signed) $(opal_signed) $(sipl_signed)))
-ifeq ($(any_signed),true)
-bin_pkg_name=$(bin_pkg_name_unsigned)
-else
-bin_pkg_name=$(bin_pkg_name_signed)
-endif
+all-packages = $(shell dh_listpackages)
+image-package = $(filter linux-image-% user-%, $(filter-out %-dbg, $(all-packages)))
+image-dbg-package = $(filter %-dbg, $(all-packages))
+libc-dev-package = $(filter linux-libc-dev, $(all-packages))
+headers-package = $(filter linux-headers-%, $(all-packages))
 
-# Stages -- support both DEB_STAGE=stage1 and DEB_BUILD_PROFILE=bootstrap
-ifeq ($(DEB_STAGE),stage1)
-    DEB_BUILD_PROFILES=stage1
-endif
-ifneq ($(DEB_BUILD_PROFILE),)
-    DEB_BUILD_PROFILES=$(DEB_BUILD_PROFILE)
-endif
-ifneq ($(filter stage1,$(DEB_BUILD_PROFILES)),)
-    do_tools=false
-    do_source_package=false
-    do_flavour_image_package=false
-    do_flavour_header_package=false
-endif
+mk-files = $(patsubst binary-%,debian/%.files,$1)
+package = $($(@:binary-%=%-package))
 
-# autopkgtest -- rebuild support
-#  - only build the first flavour on the assumption it is representative
-#  - disable dkms builds as the versions used may have been deleted
-ifneq ($(filter autopkgtest,$(DEB_BUILD_PROFILES)),)
-	flavours := $(firstword $(flavours))
-$(foreach _m,$(all_dkms_modules),$(eval do_$(_m) = false))
-endif
+# DH_OPTION is an environment variable common for all debhelper commands.
+# We could 'export' it, but here it is passed from the command line to clarify
+# which package is being processed in the build log.
+DH_OPTIONS = -p$(package)
 
-# Being used to build a mainline build -- turn off things which do not work.
-ifeq ($(do_mainline_build),true)
-	do_tools=false
-	no_dumpfile=1
-$(foreach _m,$(all_dkms_modules),$(eval do_$(_m) = false))
-	do_skip_checks=true
-endif
+# Note: future removal of KDEB_COMPRESS
+# dpkg-deb >= 1.21.10 supports the DPKG_DEB_COMPRESSOR_TYPE environment
+# variable, which provides the same functionality as KDEB_COMPRESS. The
+# KDEB_COMPRESS variable will be removed in the future.
+define binary
+	$(Q)dh_testdir $(DH_OPTIONS)
+	$(Q)dh_testroot $(DH_OPTIONS)
+	$(Q)dh_prep $(DH_OPTIONS)
+	$(Q)+$(MAKE) $(make-opts) run-command KBUILD_RUN_COMMAND='+$$(srctree)/scripts/package/builddeb $(package)'
+	$(Q)dh_installdocs $(DH_OPTIONS)
+	$(Q)dh_installchangelogs $(DH_OPTIONS)
+	$(Q)dh_compress $(DH_OPTIONS)
+	$(Q)dh_fixperms $(DH_OPTIONS)
+	$(Q)dh_gencontrol $(DH_OPTIONS) -- -f$(call mk-files,$@)
+	$(Q)dh_md5sums $(DH_OPTIONS)
+	$(Q)dh_builddeb $(DH_OPTIONS) -- $(addprefix -Z,$(KDEB_COMPRESS))
+endef
 
-# Disable tools build and packaging if do_tools != true
-ifneq ($(do_tools),true)
-	do_linux_tools = false
-	do_cloud_tools = false
-	do_tools_common = false
-	do_tools_host = false
-endif
+.PHONY: $(binary-targets)
+$(binary-targets): build-arch
+	$(Q)truncate -s0 $(call mk-files,$@)
+	$(if $(package),$(binary))
 
-# Either tools package needs the common source preparation
-do_any_tools=$(sort $(filter-out false,$(do_linux_tools) $(do_cloud_tools)))
+.PHONY: binary binary-indep binary-arch
+binary: binary-arch binary-indep
+binary-indep: build-indep
+binary-arch: $(binary-targets)
+	$(Q)cat $(call mk-files,$^) > debian/files
 
-# Debian Build System targets
-.PHONY: binary
-binary: binary-indep binary-arch
-
-.PHONY: build
+.PHONY: build build-indep build-arch
 build: build-arch build-indep
+build-indep:
+build-arch:
+	$(Q)$(MAKE) $(make-opts) olddefconfig
+	$(Q)$(MAKE) $(make-opts) $(if $(filter um,$(ARCH)),,headers) all
 
 .PHONY: clean
-clean: debian/control debian/canonical-certs.pem debian/canonical-revoked-certs.pem
-	dh_testdir
-	dh_testroot
-	dh_clean
+clean:
+	$(Q)dh_clean
+	$(Q)rm -rf debian/deb-env.vars* debian/*.files
+	$(Q)$(MAKE) ARCH=$(ARCH) clean
 
-	# normal build junk
-	rm -rf $(DEBIAN)/abi
-	rm -rf $(builddir) $(stampdir)
-	rm -rf debian/linux-*/
-	rm -rf debian/tmp-headers
+# If DEB_HOST_ARCH is empty, it is likely that debian/rules was executed
+# directly. Run 'dpkg-architecture --print-set --print-format=make' to
+# generate a makefile construct that exports all DEB_* variables.
+ifndef DEB_HOST_ARCH
+include debian/deb-env.vars
 
-	cp $(DEBIAN)/changelog debian/changelog
-
-	# If we have a reconstruct script use it.
-	[ -f $(DEBIAN)/reconstruct ] && bash $(DEBIAN)/reconstruct || true
-
-	rm -f debian/scripts/fix-filenames
-
-.PHONY: distclean
-distclean: clean
-	rm -rf debian/control debian/changelog
-
-# Builds the image, arch headers and debug packages
-include debian/rules.d/2-binary-arch.mk
-
-# Builds the source and linux-headers indep packages
-include debian/rules.d/3-binary-indep.mk
-
-# Calculate Ubuntu Compatible Signing levels
-UBUNTU_COMPATIBLE_SIGNING=$(shell /bin/sh debian/scripts/ubuntu-compatible-signing)
-
-# Misc stuff
-debian/control: debian/canonical-revoked-certs.pem debian/canonical-certs.pem $(DEBIAN)/changelog FORCE
-	$(SHELL) debian/scripts/control-create $(DEB_SOURCE) > $@
-	sed -i -e 's/PKGVER/$(DEB_VERSION_UPSTREAM)/g'                          \
-	        -e 's/ABINUM/$(abinum)/g'                                       \
-		-e 's/SRCPKGNAME/$(DEB_SOURCE)/g'                               \
-		-e 's/=SERIES=/$(DEB_DISTRIBUTION)/g'                           \
-		-e 's|\(^Maintainer:.*\)|\1\nXSC-Ubuntu-Compatible-Signing: $(UBUNTU_COMPATIBLE_SIGNING)|g' \
-		-e 's/\(^Build-Depends:$$\)/\1\n$(GCC_BUILD_DEPENDS)/g'         \
-	$@
-
-debian/canonical-certs.pem: $(wildcard debian/certs/*.pem $(DEBIAN)/certs/*.pem)
-	for cert in $(sort $(notdir $^));					\
-	do									\
-		for dir in $(DEBIAN) debian;					\
-		do								\
-			if [ -f "$$dir/certs/$$cert" ]; then			\
-				cat "$$dir/certs/$$cert";			\
-				break;						\
-			fi;							\
-		done;								\
-	done >"$@"
-
-debian/canonical-revoked-certs.pem: $(wildcard debian/revoked-certs/*.pem $(DEBIAN)/revoked-certs/*.pem)
-	for cert in $(sort $(notdir $^));					\
-	do									\
-		for dir in $(DEBIAN) debian;					\
-		do								\
-			if [ -f "$$dir/revoked-certs/$$cert" ]; then		\
-				cat "$$dir/revoked-certs/$$cert";		\
-				break;						\
-			fi;							\
-		done;								\
-	done >"$@"
-
-# delete partially updated (i.e. corrupted) files on error
-.DELETE_ON_ERROR:
-
-# Add FORCE to the prerequisites of a target to force it to be always rebuilt.
-.PHONY: FORCE debian/canonical-certs.pem debian/canonical-revoked-certs.pem
+debian/deb-env.vars:
+	$(Q)dpkg-architecture -a$$(cat debian/arch) --print-set --print-format=make > $@.tmp
+	$(Q)mv $@.tmp $@
+endif

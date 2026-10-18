@@ -1557,9 +1557,8 @@ static void gfx_v6_0_setup_spi(struct amdgpu_device *adev)
 			data = RREG32(mmSPI_STATIC_THREAD_MGMT_3);
 			active_cu = gfx_v6_0_get_cu_enabled(adev);
 
-			mask = 1;
 			for (k = 0; k < 16; k++) {
-				mask <<= k;
+				mask = 1u << k;
 				if (active_cu & mask) {
 					data &= ~mask;
 					WREG32(mmSPI_STATIC_THREAD_MGMT_3, data);
@@ -2396,6 +2395,13 @@ static void gfx_v6_0_ring_emit_pipeline_sync(struct amdgpu_ring *ring)
 	amdgpu_ring_write(ring, 4); /* poll interval */
 }
 
+static void gfx_v6_0_ring_emit_hdp_flush(struct amdgpu_ring *ring)
+{
+	pr_debug_ratelimited("gfx_v6_0: emitting HDP coherency flush on ring %s\n", ring->name);
+	amdgpu_ring_write(ring, PACKET0(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 0));
+	amdgpu_ring_write(ring, 0x1);
+}
+
 static void gfx_v6_0_ring_emit_vm_flush(struct amdgpu_ring *ring,
 					unsigned vmid, uint64_t pd_addr)
 {
@@ -2512,8 +2518,10 @@ static void gfx_v6_0_enable_lbpw(struct amdgpu_device *adev, bool enable)
 	WREG32_FIELD(RLC_LB_CNTL, LOAD_BALANCE_ENABLE, enable ? 1 : 0);
 
 	if (!enable) {
+		mutex_lock(&adev->grbm_idx_mutex);
 		gfx_v6_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
 		WREG32(mmSPI_LB_CU_MASK, 0x00ff);
+		mutex_unlock(&adev->grbm_idx_mutex);
 	}
 }
 
@@ -2601,7 +2609,7 @@ static void gfx_v6_0_init_cg(struct amdgpu_device *adev)
 
 static int gfx_v6_0_rlc_resume(struct amdgpu_device *adev)
 {
-	u32 i;
+	u32 i, lb_cntl, lb_cntr_max, lb_params, rlc_311f, rlc_3122;
 	const struct rlc_firmware_header_v1_0 *hdr;
 	const __le32 *fw_data;
 	u32 fw_size;
@@ -2611,14 +2619,24 @@ static int gfx_v6_0_rlc_resume(struct amdgpu_device *adev)
 		return -EINVAL;
 
 	adev->gfx.rlc.funcs->stop(adev);
+
+	lb_cntl = RREG32(mmRLC_LB_CNTL);
+	lb_cntr_max = RREG32(mmRLC_LB_CNTR_MAX);
+	lb_params = RREG32(mmRLC_LB_PARAMS);
+	rlc_311f = RREG32(0x311f);
+	rlc_3122 = RREG32(0x3122);
+
 	adev->gfx.rlc.funcs->reset(adev);
 	gfx_v6_0_init_pg(adev);
 	gfx_v6_0_init_cg(adev);
 
 	WREG32(mmRLC_RL_BASE, 0);
 	WREG32(mmRLC_RL_SIZE, 0);
-	WREG32(mmRLC_LB_CNTL, 0);
-	WREG32(mmRLC_LB_CNTR_MAX, 0xffffffff);
+	WREG32(mmRLC_LB_PARAMS, lb_params);
+	WREG32(0x311f, rlc_311f);
+	WREG32(0x3122, rlc_3122);
+	WREG32(mmRLC_LB_CNTL, lb_cntl);
+	WREG32(mmRLC_LB_CNTR_MAX, lb_cntr_max ? lb_cntr_max : 0xffffffff);
 	WREG32(mmRLC_LB_CNTR_INIT, 0);
 	WREG32(mmRLC_LB_INIT_CU_MASK, 0xffffffff);
 
@@ -3117,10 +3135,27 @@ static void gfx_v6_0_read_wave_sgprs(struct amdgpu_device *adev, uint32_t xcc_id
 		start + SQIND_WAVE_SGPRS_OFFSET, size, dst);
 }
 
+#ifndef SRBM_GFX_CNTL__PIPEID_MASK
+#define SRBM_GFX_CNTL__PIPEID_MASK	0x00000003L
+#define SRBM_GFX_CNTL__PIPEID__SHIFT	0x00000000
+#define SRBM_GFX_CNTL__MEID_MASK	0x0000000cL
+#define SRBM_GFX_CNTL__MEID__SHIFT	0x00000002
+#define SRBM_GFX_CNTL__QUEUEID_MASK	0x00000700L
+#define SRBM_GFX_CNTL__QUEUEID__SHIFT	0x00000008
+#endif
+
 static void gfx_v6_0_select_me_pipe_q(struct amdgpu_device *adev,
 				  u32 me, u32 pipe, u32 q, u32 vm, u32 xcc_id)
 {
-	drm_info(adev_to_drm(adev), "Not implemented\n");
+	u32 data = ((pipe << SRBM_GFX_CNTL__PIPEID__SHIFT) &
+		    SRBM_GFX_CNTL__PIPEID_MASK) |
+		   ((me << SRBM_GFX_CNTL__MEID__SHIFT) &
+		    SRBM_GFX_CNTL__MEID_MASK) |
+		   ((vm << SRBM_GFX_CNTL__VMID__SHIFT) &
+		    SRBM_GFX_CNTL__VMID_MASK) |
+		   ((q << SRBM_GFX_CNTL__QUEUEID__SHIFT) &
+		    SRBM_GFX_CNTL__QUEUEID_MASK);
+	WREG32(mmSRBM_GFX_CNTL, data);
 }
 
 static const struct amdgpu_gfx_funcs gfx_v6_0_gfx_funcs = {
@@ -3643,6 +3678,37 @@ static int gfx_v6_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
 	return 0;
 }
 
+static void gfx_v6_0_get_clockgating_state(struct amdgpu_ip_block *ip_block,
+					   u64 *flags)
+{
+	struct amdgpu_device *adev = ip_block->adev;
+	u32 data;
+
+	/* AMD_CG_SUPPORT_GFX_MGCG */
+	data = RREG32(mmRLC_CGTT_MGCG_OVERRIDE);
+	if (!(data & 0x00000003))
+		*flags |= AMD_CG_SUPPORT_GFX_MGCG;
+
+	/* AMD_CG_SUPPORT_GFX_CGCG & CGLS */
+	data = RREG32(mmRLC_CGCG_CGLS_CTRL);
+	if (data & RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK)
+		*flags |= AMD_CG_SUPPORT_GFX_CGCG;
+	if (data & RLC_CGCG_CGLS_CTRL__CGLS_EN_MASK)
+		*flags |= AMD_CG_SUPPORT_GFX_CGLS;
+
+	/* AMD_CG_SUPPORT_GFX_CGTS & CGTS_LS */
+	data = RREG32(mmCGTS_SM_CTRL_REG);
+	if (!(data & CGTS_SM_CTRL_REG__OVERRIDE_MASK))
+		*flags |= AMD_CG_SUPPORT_GFX_CGTS;
+	if (!(data & CGTS_SM_CTRL_REG__LS_OVERRIDE_MASK))
+		*flags |= AMD_CG_SUPPORT_GFX_CGTS_LS;
+
+	/* AMD_CG_SUPPORT_GFX_CP_LS & MGLS */
+	data = RREG32(mmCP_MEM_SLP_CNTL);
+	if (data & CP_MEM_SLP_CNTL__CP_MEM_LS_EN_MASK)
+		*flags |= AMD_CG_SUPPORT_GFX_CP_LS | AMD_CG_SUPPORT_GFX_MGLS;
+}
+
 static void gfx_v6_0_emit_mem_sync(struct amdgpu_ring *ring)
 {
 	amdgpu_ring_write(ring, PACKET3(PACKET3_SURFACE_SYNC, 3));
@@ -3669,6 +3735,7 @@ static const struct amd_ip_funcs gfx_v6_0_ip_funcs = {
 	.wait_for_idle = gfx_v6_0_wait_for_idle,
 	.soft_reset = gfx_v6_0_soft_reset,
 	.set_clockgating_state = gfx_v6_0_set_clockgating_state,
+	.get_clockgating_state = gfx_v6_0_get_clockgating_state,
 	.set_powergating_state = gfx_v6_0_set_powergating_state,
 };
 
@@ -3703,6 +3770,7 @@ static const struct amdgpu_ring_funcs gfx_v6_0_ring_funcs_gfx = {
 	.init_cond_exec = gfx_v6_0_ring_emit_init_cond_exec,
 	.emit_wreg = gfx_v6_0_ring_emit_wreg,
 	.emit_mem_sync = gfx_v6_0_emit_mem_sync,
+	.emit_hdp_flush = gfx_v6_0_ring_emit_hdp_flush,
 };
 
 static const struct amdgpu_ring_funcs gfx_v6_0_ring_funcs_compute = {
@@ -3733,6 +3801,7 @@ static const struct amdgpu_ring_funcs gfx_v6_0_ring_funcs_compute = {
 	.init_cond_exec = gfx_v6_0_ring_emit_init_cond_exec,
 	.emit_wreg = gfx_v6_0_ring_emit_wreg,
 	.emit_mem_sync = gfx_v6_0_emit_mem_sync,
+	.emit_hdp_flush = gfx_v6_0_ring_emit_hdp_flush,
 };
 
 static void gfx_v6_0_set_ring_funcs(struct amdgpu_device *adev)
