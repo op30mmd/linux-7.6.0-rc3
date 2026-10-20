@@ -3078,12 +3078,13 @@ static int dce_v6_0_pageflip_irq(struct amdgpu_device *adev,
 	struct amdgpu_flip_work *works;
 
 	crtc_id = (entry->src_id - 8) >> 1;
-	amdgpu_crtc = adev->mode_info.crtcs[crtc_id];
 
 	if (crtc_id >= adev->mode_info.num_crtc) {
 		DRM_ERROR("invalid pageflip crtc %d\n", crtc_id);
 		return -EINVAL;
 	}
+
+	amdgpu_crtc = adev->mode_info.crtcs[crtc_id];
 
 	if (RREG32(mmGRPH_INTERRUPT_STATUS + crtc_offsets[crtc_id]) &
 	    GRPH_INTERRUPT_STATUS__GRPH_PFLIP_INT_OCCURRED_MASK)
