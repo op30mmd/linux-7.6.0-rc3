@@ -1347,6 +1347,10 @@ int si_get_temp(struct radeon_device *rdev)
 
 	actual_temp = (actual_temp * 1000);
 
+	/* CTF_TEMP counts whole degrees Celsius (the 255 sentinel above is
+	 * the top of the 9 bit range, the same scale the thermal trip
+	 * registers and the fan curve anchors use). Do not rescale.
+	 */
 	return actual_temp;
 }
 
