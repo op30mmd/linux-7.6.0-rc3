@@ -29,6 +29,11 @@ enum gfx_change_state {
 	sGpuChangeState_D3Entry,
 };
 
+/* The legacy DPM backends (si_dpm, kv_dpm, ...) install themselves as
+ * the powerplay handle, the PowerPlay backends install the hwmgr.
+ */
+#define amdgpu_dpm_is_legacy_dpm(adev) ((adev)->powerplay.pp_handle == (adev))
+
 enum amdgpu_int_thermal_type {
 	THERMAL_TYPE_NONE,
 	THERMAL_TYPE_EXTERNAL,

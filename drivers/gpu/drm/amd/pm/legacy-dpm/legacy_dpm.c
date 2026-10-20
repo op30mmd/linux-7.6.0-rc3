@@ -668,8 +668,12 @@ void amdgpu_add_thermal_controller(struct amdgpu_device *adev)
 		adev->pm.fan_pulses_per_revolution =
 			controller->ucFanParameters & ATOM_PP_FANPARAMETERS_TACHOMETER_PULSES_PER_REVOLUTION_MASK;
 		if (adev->pm.fan_pulses_per_revolution) {
-			adev->pm.fan_min_rpm = controller->ucFanMinRPM;
-			adev->pm.fan_max_rpm = controller->ucFanMaxRPM;
+			/* ucFanMinRPM/ucFanMaxRPM are in hundreds of RPM,
+			 * the rest of the driver (and the hwmon ABI) wants
+			 * plain RPM
+			 */
+			adev->pm.fan_min_rpm = controller->ucFanMinRPM * 100;
+			adev->pm.fan_max_rpm = controller->ucFanMaxRPM * 100;
 		}
 		if (controller->ucType == ATOM_PP_THERMALCONTROLLER_RV6xx) {
 			drm_info(adev_to_drm(adev), "Internal thermal controller %s fan control\n",
