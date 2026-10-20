@@ -252,7 +252,8 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 	drm_exec_init(&exec, DRM_EXEC_IGNORE_DUPLICATES, 1 + coredump->num_ibs);
 	drm_exec_until_all_locked(&exec) {
 		vm = amdgpu_vm_lock_by_pasid(adev, coredump->pasid, &exec);
-		if (!vm)
+		drm_exec_retry_on_contention(&exec);
+		if (IS_ERR_OR_NULL(vm))
 			goto unlock;
 
 		for (int i = 0; i < coredump->num_ibs; i++) {
@@ -264,6 +265,8 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 				continue;
 
 			abo = mapping->bo_va->base.bo;
+			if (!abo)
+				continue;
 			r = drm_exec_lock_obj(&exec, &abo->tbo.base);
 			drm_exec_retry_on_contention(&exec);
 			if (r)
@@ -273,9 +276,12 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 
 	for (int i = 0; i < coredump->num_ibs; i++) {
 		bool emit_content = false;
+		size_t ib_bytes = (size_t)coredump->ibs[i].ib_size_dw * 4;
 
-		ib_content = kvmalloc_array(coredump->ibs[i].ib_size_dw, 4,
-					    GFP_KERNEL);
+		if (!ib_bytes)
+			continue;
+
+		ib_content = kvmalloc(ib_bytes, GFP_KERNEL);
 		if (!ib_content)
 			continue;
 
@@ -286,7 +292,20 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 			goto output_ib_content;
 
 		abo = mapping->bo_va->base.bo;
-		offset = va_start - mapping->start * AMDGPU_GPU_PAGE_SIZE;
+		/* PRT mappings have no BO backing, and an evicted BO has no
+		 * resource to walk; nothing to dump in either case.
+		 */
+		if (!abo || !abo->tbo.resource)
+			goto output_ib_content;
+
+		offset = (va_start - mapping->start * AMDGPU_GPU_PAGE_SIZE) +
+			 mapping->offset;
+		/* A hung submission's IB can point past the end of the BO it
+		 * sits in; never walk the mapped pages beyond the allocation.
+		 */
+		if (offset >= abo->tbo.base.size ||
+		    ib_bytes > abo->tbo.base.size - offset)
+			goto output_ib_content;
 
 		if (abo->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) {
 			struct amdgpu_res_cursor cursor;
@@ -297,7 +316,7 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 				goto output_ib_content;
 
 			amdgpu_res_first(abo->tbo.resource, offset,
-					 coredump->ibs[i].ib_size_dw * 4, &cursor);
+					 ib_bytes, &cursor);
 			while (cursor.remaining) {
 				amdgpu_device_mm_access(adev, cursor.start,
 							&ib_content[off], cursor.size,
@@ -307,16 +326,19 @@ amdgpu_devcoredump_print_ibs(struct drm_printer *p,
 			}
 			emit_content = true;
 		} else {
+			struct ttm_bo_kmap_obj map;
+			bool is_iomem;
+
 			r = ttm_bo_kmap(&abo->tbo, 0, PFN_UP(abo->tbo.base.size),
-					&abo->kmap);
+					&map);
 			if (r)
 				goto output_ib_content;
 
-			kptr = amdgpu_bo_kptr(abo);
+			kptr = ttm_kmap_obj_virtual(&map, &is_iomem);
 			kptr += offset;
-			memcpy(ib_content, kptr, coredump->ibs[i].ib_size_dw * 4);
+			memcpy(ib_content, kptr, ib_bytes);
 
-			amdgpu_bo_kunmap(abo);
+			ttm_bo_kunmap(&map);
 			emit_content = true;
 		}
 
