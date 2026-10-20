@@ -288,9 +288,9 @@ static int uvd_v3_1_fw_validate(struct amdgpu_device *adev)
 	int i;
 	uint32_t keysel = adev->uvd.keyselect;
 
-	if (RREG32(mmUVD_FW_START) & UVD_FW_STATUS__PASS_MASK) {
+	if (RREG32(mmUVD_FW_STATUS) & UVD_FW_STATUS__PASS_MASK) {
 		dev_dbg(adev->dev, "UVD keyselect already set: 0x%x (on CPU: 0x%x)\n",
-			RREG32(mmUVD_FW_START), adev->uvd.keyselect);
+			RREG32(mmUVD_FW_STATUS), adev->uvd.keyselect);
 		return 0;
 	}
 
@@ -670,11 +670,17 @@ static int uvd_v3_1_hw_init(struct amdgpu_ip_block *ip_block)
 
 	r = uvd_v3_1_fw_validate(adev);
 	if (r) {
+		amdgpu_dpm_enable_uvd(adev, false);
 		drm_err(adev_to_drm(adev), "UVD Firmware validate fail (%d).\n", r);
 		return r;
 	}
 
-	uvd_v3_1_start(adev);
+	r = uvd_v3_1_start(adev);
+	if (r) {
+		amdgpu_dpm_enable_uvd(adev, false);
+		drm_err(adev_to_drm(adev), "UVD start fail (%d).\n", r);
+		return r;
+	}
 
 	r = amdgpu_ring_test_helper(ring);
 	if (r) {
@@ -804,6 +810,7 @@ static int uvd_v3_1_wait_for_idle(struct amdgpu_ip_block *ip_block)
 	for (i = 0; i < adev->usec_timeout; i++) {
 		if (!(RREG32(mmSRBM_STATUS) & SRBM_STATUS__UVD_BUSY_MASK))
 			return 0;
+		udelay(1);
 	}
 	return -ETIMEDOUT;
 }
