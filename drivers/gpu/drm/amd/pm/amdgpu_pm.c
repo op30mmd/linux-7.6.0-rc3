@@ -2650,7 +2650,7 @@ static int default_attr_update(struct amdgpu_device *adev, struct amdgpu_device_
 		     gc_ver != IP_VERSION(9, 4, 3)) ||
 		    gc_ver == IP_VERSION(9, 0, 1) ||
 		    (adev->family == AMDGPU_FAMILY_SI &&
-		     !adev->powerplay.pp_handle))
+		     amdgpu_dpm_is_legacy_dpm(adev)))
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(vcn_busy_percent)) {
 		if (!(gc_ver == IP_VERSION(9, 3, 0) ||
@@ -3868,9 +3868,12 @@ static umode_t hwmon_attributes_visible(struct kobject *kobj,
 
 	/* Oland PowerPlay reports vddc from the live performance level
 	 * via AMDGPU_PP_SENSOR_VDDGFX, so exempt it from the SI-wide hide.
+	 * Oland on the legacy DPM backend has no such sensor, so keep it
+	 * hidden there.
 	 */
 	if (((adev->family == AMDGPU_FAMILY_SI &&
-	      adev->asic_type != CHIP_OLAND) ||
+	      (adev->asic_type != CHIP_OLAND ||
+	       adev->powerplay.pp_handle == adev)) ||
 	     adev->family == AMDGPU_FAMILY_KV ||	/* not implemented yet */
 	     amdgpu_is_multi_aid(adev)) &&
 	    (attr == &sensor_dev_attr_in0_input.dev_attr.attr ||
@@ -3899,11 +3902,14 @@ static umode_t hwmon_attributes_visible(struct kobject *kobj,
 
 	/* Oland PowerPlay reports the single CTF_TEMP sensor under the
 	 * hotspot/mem names with shared trips (see
-	 * si_get_thermal_temperature_range), so exempt it here.
+	 * si_get_thermal_temperature_range), so exempt it here. The legacy
+	 * si_dpm backend has none of those sensors, so keep them hidden
+	 * there.
 	 */
 	if ((((adev->flags & AMD_IS_APU) || gc_ver < IP_VERSION(9, 0, 0)) &&
 	     !(adev->family == AMDGPU_FAMILY_SI &&
-	       adev->asic_type == CHIP_OLAND)) &&
+	       adev->asic_type == CHIP_OLAND &&
+	       adev->powerplay.pp_handle != adev)) &&
 	    (gc_ver != IP_VERSION(9, 4, 3) && gc_ver != IP_VERSION(9, 4, 4)) &&
 	    (attr == &sensor_dev_attr_temp2_input.dev_attr.attr ||
 	     attr == &sensor_dev_attr_temp2_label.dev_attr.attr ||
@@ -3926,12 +3932,14 @@ static umode_t hwmon_attributes_visible(struct kobject *kobj,
 	}
 
 	/* only SOC15 dGPUs support hotspot and mem temperatures, plus
-	 * Oland which shares its single CTF sensor/trips across the
-	 * temp1/2/3 names (see si_get_thermal_temperature_range).
+	 * Oland PowerPlay which shares its single CTF sensor/trips across
+	 * the temp1/2/3 names (see si_get_thermal_temperature_range). The
+	 * legacy si_dpm backend does not, so keep them hidden there.
 	 */
 	if ((((adev->flags & AMD_IS_APU) || gc_ver < IP_VERSION(9, 0, 0)) &&
 	     !(adev->family == AMDGPU_FAMILY_SI &&
-	       adev->asic_type == CHIP_OLAND)) &&
+	       adev->asic_type == CHIP_OLAND &&
+	       adev->powerplay.pp_handle != adev)) &&
 	    (attr == &sensor_dev_attr_temp2_crit_hyst.dev_attr.attr ||
 	     attr == &sensor_dev_attr_temp3_crit_hyst.dev_attr.attr ||
 	     attr == &sensor_dev_attr_temp1_emergency.dev_attr.attr ||

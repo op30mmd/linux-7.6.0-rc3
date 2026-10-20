@@ -123,7 +123,19 @@ static void pp_swctf_delayed_work_handler(struct work_struct *work)
 							     AMDGPU_PP_SENSOR_EDGE_TEMP,
 							     &gpu_temperature,
 							     &size);
-		if (!ret && gpu_temperature / 1000 < range->sw_ctf_threshold)
+		/*
+		 * Both the sensor reading and the threshold are in
+		 * millidegrees Celsius (sw_ctf_threshold is taken from the
+		 * thermal range, which is in millidegrees too). Dividing the
+		 * reading by 1000 compared degrees against millidegrees, so
+		 * the test was always true and the shutdown never ran.
+		 *
+		 * A reading of 255 C is the out of range sentinel, not a
+		 * temperature: a glitching sensor must not power the machine
+		 * off.
+		 */
+		if (!ret && (gpu_temperature >= 255000 ||
+			     gpu_temperature < range->sw_ctf_threshold))
 			return;
 	}
 

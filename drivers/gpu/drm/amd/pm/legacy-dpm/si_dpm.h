@@ -386,7 +386,7 @@ struct si_mc_reg_entry {
 struct si_mc_reg_table {
 	u8 last;
 	u8 num_entries;
-	u16 valid_flag;
+	u32 valid_flag;
 	struct si_mc_reg_entry mc_reg_table_entry[MAX_AC_TIMING_ENTRIES];
 	SMC_NIslands_MCRegisterAddress mc_reg_address[SMC_SISLANDS_MC_REGISTER_ARRAY_SIZE];
 };

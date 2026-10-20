@@ -6125,7 +6125,7 @@ static void si_set_valid_flag(struct si_mc_reg_table *table)
 	for (i = 0; i < table->last; i++) {
 		for (j = 1; j < table->num_entries; j++) {
 			if (table->mc_reg_table_entry[j-1].mc_data[i] != table->mc_reg_table_entry[j].mc_data[i]) {
-				table->valid_flag |= 1 << i;
+				table->valid_flag |= 1U << i;
 				break;
 			}
 		}
@@ -6227,7 +6227,7 @@ static void si_populate_mc_reg_addresses(struct amdgpu_device *adev,
 	u32 i, j;
 
 	for (i = 0, j = 0; j < si_pi->mc_reg_table.last; j++) {
-		if (si_pi->mc_reg_table.valid_flag & (1 << j)) {
+		if (si_pi->mc_reg_table.valid_flag & (1U << j)) {
 			if (i >= SMC_SISLANDS_MC_REGISTER_ARRAY_SIZE)
 				break;
 			mc_reg_table->address[i].s0 =
@@ -6247,7 +6247,7 @@ static void si_convert_mc_registers(const struct si_mc_reg_entry *entry,
 	u32 i, j;
 
 	for(i = 0, j = 0; j < num_entries; j++) {
-		if (valid_flag & (1 << j)) {
+		if (valid_flag & (1U << j)) {
 			data->value[i] = cpu_to_be32(entry->mc_data[j]);
 			i++;
 		}
@@ -6653,6 +6653,7 @@ static int si_thermal_setup_fan_table(struct amdgpu_device *adev)
 	struct si_power_info *si_pi = si_get_pi(adev);
 	PP_SIslands_FanTable fan_table = { FDO_MODE_HARDWARE };
 	u32 duty100;
+	u32 t_min, t_med, t_high, pwm_min, pwm_med, pwm_high;
 	u32 t_diff1, t_diff2, pwm_diff1, pwm_diff2;
 	u16 fdo_min, slope1, slope2;
 	u32 reference_clock, tmp;
@@ -6671,22 +6672,46 @@ static int si_thermal_setup_fan_table(struct amdgpu_device *adev)
 		return 0;
 	}
 
-	tmp64 = (u64)adev->pm.dpm.fan.pwm_min * duty100;
+	/* The VBIOS curve, in 0.01 C and 0.01 percent units. The slopes
+	 * below divide by the temperature differences, so equal (or
+	 * inverted) breakpoints divide by zero: fall back to a sane curve
+	 * instead of failing. This runs with the SMC halted, so bailing out
+	 * here used to leave the SMC halted for good.
+	 */
+	t_min = adev->pm.dpm.fan.t_min;
+	t_med = adev->pm.dpm.fan.t_med;
+	t_high = adev->pm.dpm.fan.t_high;
+	pwm_min = adev->pm.dpm.fan.pwm_min;
+	pwm_med = adev->pm.dpm.fan.pwm_med;
+	pwm_high = adev->pm.dpm.fan.pwm_high;
+
+	if (t_min == 0 || t_med <= t_min || t_high <= t_med ||
+	    pwm_min > pwm_med || pwm_med > pwm_high || pwm_high > 10000) {
+		DRM_WARN("invalid VBIOS fan curve, using the default one\n");
+		t_min = 3500;
+		t_med = 5000;
+		t_high = 6500;
+		pwm_min = 2000;
+		pwm_med = 5000;
+		pwm_high = 10000;
+	}
+
+	tmp64 = (u64)pwm_min * duty100;
 	do_div(tmp64, 10000);
 	fdo_min = (u16)tmp64;
 
-	t_diff1 = adev->pm.dpm.fan.t_med - adev->pm.dpm.fan.t_min;
-	t_diff2 = adev->pm.dpm.fan.t_high - adev->pm.dpm.fan.t_med;
+	t_diff1 = t_med - t_min;
+	t_diff2 = t_high - t_med;
 
-	pwm_diff1 = adev->pm.dpm.fan.pwm_med - adev->pm.dpm.fan.pwm_min;
-	pwm_diff2 = adev->pm.dpm.fan.pwm_high - adev->pm.dpm.fan.pwm_med;
+	pwm_diff1 = pwm_med - pwm_min;
+	pwm_diff2 = pwm_high - pwm_med;
 
 	slope1 = (u16)((50 + ((16 * duty100 * pwm_diff1) / t_diff1)) / 100);
 	slope2 = (u16)((50 + ((16 * duty100 * pwm_diff2) / t_diff2)) / 100);
 
-	fan_table.temp_min = cpu_to_be16((50 + adev->pm.dpm.fan.t_min) / 100);
-	fan_table.temp_med = cpu_to_be16((50 + adev->pm.dpm.fan.t_med) / 100);
-	fan_table.temp_max = cpu_to_be16((50 + adev->pm.dpm.fan.t_max) / 100);
+	fan_table.temp_min = cpu_to_be16((50 + t_min) / 100);
+	fan_table.temp_med = cpu_to_be16((50 + t_med) / 100);
+	fan_table.temp_max = cpu_to_be16((50 + max_t(u32, adev->pm.dpm.fan.t_max, t_high)) / 100);
 	fan_table.slope1 = cpu_to_be16(slope1);
 	fan_table.slope2 = cpu_to_be16(slope2);
 	fan_table.fdo_min = cpu_to_be16(fdo_min);
@@ -6806,6 +6831,12 @@ static int si_dpm_set_fan_speed_pwm(void *handle,
 	return 0;
 }
 
+/* The hwmon pwm1_enable ABI (AMD_FAN_CTRL_NONE/MANUAL/AUTO) and the
+ * CG_FDO_CTRL2.FDO_PWM_MODE encoding (FDO_PWM_MODE_*) are different
+ * things. Treating every non-zero mode as "manual" made
+ * AMD_FAN_CTRL_AUTO stop the SMC fan control and program an invalid FDO
+ * mode, freezing the fan instead of handing it back to the curve.
+ */
 static int si_dpm_set_fan_control_mode(void *handle, u32 mode)
 {
 	struct amdgpu_device *adev = (struct amdgpu_device *)handle;
@@ -6813,17 +6844,27 @@ static int si_dpm_set_fan_control_mode(void *handle, u32 mode)
 	if (mode == U32_MAX)
 		return -EINVAL;
 
-	if (mode) {
-		/* stop auto-manage */
+	switch (mode) {
+	case AMD_FAN_CTRL_NONE:
+		/* no fan speed control: stop driving the fan */
 		if (adev->pm.dpm.fan.ucode_fan_control)
 			si_fan_ctrl_stop_smc_fan_control(adev);
-		si_fan_ctrl_set_static_mode(adev, mode);
-	} else {
-		/* restart auto-manage */
+		break;
+	case AMD_FAN_CTRL_MANUAL:
+		/* manual: the driver programs the duty, so the SMC must not */
+		if (adev->pm.dpm.fan.ucode_fan_control)
+			si_fan_ctrl_stop_smc_fan_control(adev);
+		si_fan_ctrl_set_static_mode(adev, FDO_PWM_MODE_STATIC);
+		break;
+	case AMD_FAN_CTRL_AUTO:
+		/* automatic: hand the fan back to the SMC, or to the VBIOS
+		 * default curve when the SMC does not do fan control
+		 */
 		if (adev->pm.dpm.fan.ucode_fan_control)
 			si_thermal_start_smc_fan_control(adev);
 		else
 			si_fan_ctrl_set_default_mode(adev);
+		break;
 	}
 
 	return 0;
@@ -6838,11 +6879,23 @@ static int si_dpm_get_fan_control_mode(void *handle, u32 *fan_mode)
 	if (!fan_mode)
 		return -EINVAL;
 
-	if (si_pi->fan_is_controlled_by_smc)
+	if (si_pi->fan_is_controlled_by_smc) {
+		*fan_mode = AMD_FAN_CTRL_AUTO;
 		return 0;
+	}
 
 	tmp = RREG32(mmCG_FDO_CTRL2) & CG_FDO_CTRL2__FDO_PWM_MODE_MASK;
-	*fan_mode = (tmp >> CG_FDO_CTRL2__FDO_PWM_MODE__SHIFT);
+	tmp >>= CG_FDO_CTRL2__FDO_PWM_MODE__SHIFT;
+
+	switch (tmp) {
+	case FDO_PWM_MODE_STATIC:
+	case FDO_PWM_MODE_STATIC_RPM:
+		*fan_mode = AMD_FAN_CTRL_MANUAL;
+		break;
+	default:
+		*fan_mode = AMD_FAN_CTRL_AUTO;
+		break;
+	}
 
 	return 0;
 }
@@ -6863,7 +6916,7 @@ static int si_fan_ctrl_get_fan_speed_rpm(struct amdgpu_device *adev,
 	if (tach_period == 0)
 		return -ENOENT;
 
-	*speed = 60 * xclk * 10000 / tach_period;
+	*speed = (u32)div64_u64(60ULL * xclk * 10000ULL, tach_period);
 
 	return 0;
 }
@@ -6881,13 +6934,14 @@ static int si_fan_ctrl_set_fan_speed_rpm(struct amdgpu_device *adev,
 		return -ENOENT;
 
 	if ((speed < adev->pm.fan_min_rpm) ||
-	    (speed > adev->pm.fan_max_rpm))
+	    (speed > adev->pm.fan_max_rpm) ||
+	    speed == 0)
 		return -EINVAL;
 
 	if (adev->pm.dpm.fan.ucode_fan_control)
 		si_fan_ctrl_stop_smc_fan_control(adev);
 
-	tach_period = 60 * xclk * 10000 / (8 * speed);
+	tach_period = (u32)div64_u64(60ULL * xclk * 10000ULL, 8ULL * speed);
 	tmp = RREG32(mmCG_TACH_CTRL) & ~CG_TACH_CTRL__TARGET_PERIOD_MASK;
 	tmp |= tach_period << CG_TACH_CTRL__TARGET_PERIOD__SHIFT;
 	WREG32(mmCG_TACH_CTRL, tmp);
@@ -6976,12 +7030,19 @@ static int si_thermal_start_thermal_controller(struct amdgpu_device *adev)
 		if (ret)
 			return ret;
 		ret = si_thermal_setup_fan_table(adev);
-		if (ret)
-			return ret;
+		if (ret) {
+			/* the SMC must not stay halted: resume it and fall
+			 * back to the VBIOS/hardware fan curve
+			 */
+			si_resume_smc(adev);
+			adev->pm.dpm.fan.ucode_fan_control = false;
+			return 0;
+		}
 		ret = si_resume_smc(adev);
 		if (ret)
 			return ret;
-		si_thermal_start_smc_fan_control(adev);
+		if (adev->pm.dpm.fan.ucode_fan_control)
+			si_thermal_start_smc_fan_control(adev);
 	}
 
 	return 0;
@@ -7640,7 +7701,7 @@ static int si_dpm_init(struct amdgpu_device *adev)
 
 	ret = amdgpu_atombios_get_clock_dividers(adev, COMPUTE_ENGINE_PLL_PARAM,
 					     0, false, &dividers);
-	if (ret)
+	if (!ret)
 		pi->ref_div = dividers.ref_div + 1;
 	else
 		pi->ref_div = R600_REFERENCEDIVIDER_DFLT;
@@ -7866,12 +7927,12 @@ static int si_dpm_set_interrupt_state(struct amdgpu_device *adev,
 	case AMDGPU_THERMAL_IRQ_LOW_TO_HIGH:
 		switch (state) {
 		case AMDGPU_IRQ_STATE_DISABLE:
-			cg_thermal_int = RREG32_SMC(mmCG_THERMAL_INT);
+			cg_thermal_int = RREG32(mmCG_THERMAL_INT);
 			cg_thermal_int |= CG_THERMAL_INT__THERM_INT_MASK_HIGH_MASK;
 			WREG32(mmCG_THERMAL_INT, cg_thermal_int);
 			break;
 		case AMDGPU_IRQ_STATE_ENABLE:
-			cg_thermal_int = RREG32_SMC(mmCG_THERMAL_INT);
+			cg_thermal_int = RREG32(mmCG_THERMAL_INT);
 			cg_thermal_int &= ~CG_THERMAL_INT__THERM_INT_MASK_HIGH_MASK;
 			WREG32(mmCG_THERMAL_INT, cg_thermal_int);
 			break;
@@ -7883,12 +7944,12 @@ static int si_dpm_set_interrupt_state(struct amdgpu_device *adev,
 	case AMDGPU_THERMAL_IRQ_HIGH_TO_LOW:
 		switch (state) {
 		case AMDGPU_IRQ_STATE_DISABLE:
-			cg_thermal_int = RREG32_SMC(mmCG_THERMAL_INT);
+			cg_thermal_int = RREG32(mmCG_THERMAL_INT);
 			cg_thermal_int |= CG_THERMAL_INT__THERM_INT_MASK_LOW_MASK;
 			WREG32(mmCG_THERMAL_INT, cg_thermal_int);
 			break;
 		case AMDGPU_IRQ_STATE_ENABLE:
-			cg_thermal_int = RREG32_SMC(mmCG_THERMAL_INT);
+			cg_thermal_int = RREG32(mmCG_THERMAL_INT);
 			cg_thermal_int &= ~CG_THERMAL_INT__THERM_INT_MASK_LOW_MASK;
 			WREG32(mmCG_THERMAL_INT, cg_thermal_int);
 			break;
@@ -8190,9 +8251,9 @@ static int si_dpm_set_powergating_state(struct amdgpu_ip_block *ip_block,
 /* get temperature in millidegrees */
 static int si_dpm_get_temp(void *handle)
 {
+	struct amdgpu_device *adev = (struct amdgpu_device *)handle;
 	u32 temp;
 	int actual_temp = 0;
-	struct amdgpu_device *adev = (struct amdgpu_device *)handle;
 
 	temp = (RREG32(mmCG_MULT_THERMAL_STATUS) & CG_MULT_THERMAL_STATUS__CTF_TEMP_MASK) >>
 		CG_MULT_THERMAL_STATUS__CTF_TEMP__SHIFT;
@@ -8204,6 +8265,11 @@ static int si_dpm_get_temp(void *handle)
 
 	actual_temp = (actual_temp * 1000);
 
+	/* CTF_TEMP counts whole degrees Celsius: the trip registers
+	 * (DIG_THERM_INTH/INTL/DPM) and the fan curve anchors are in the
+	 * same unit, and the 255 sentinel above is the top of the 9 bit
+	 * range. Do not rescale.
+	 */
 	return actual_temp;
 }
 
@@ -8450,6 +8516,14 @@ static int si_dpm_read_sensor(void *handle, int idx,
 		return -EINVAL;
 	case AMDGPU_PP_SENSOR_GPU_TEMP:
 		*((uint32_t *)value) = si_dpm_get_temp(adev);
+		*size = 4;
+		return 0;
+	case AMDGPU_PP_SENSOR_MIN_FAN_RPM:
+		*((uint32_t *)value) = adev->pm.fan_min_rpm;
+		*size = 4;
+		return 0;
+	case AMDGPU_PP_SENSOR_MAX_FAN_RPM:
+		*((uint32_t *)value) = adev->pm.fan_max_rpm;
 		*size = 4;
 		return 0;
 	default:

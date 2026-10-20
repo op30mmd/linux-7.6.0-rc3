@@ -221,11 +221,11 @@ PPSMC_Result amdgpu_si_wait_for_smc_inactive(struct amdgpu_device *adev)
 	for (i = 0; i < adev->usec_timeout; i++) {
 		tmp = RREG32_SMC(SMC_SYSCON_CLOCK_CNTL_0);
 		if ((tmp & CKEN) == 0)
-			break;
+			return PPSMC_Result_OK;
 		udelay(1);
 	}
 
-	return PPSMC_Result_OK;
+	return PPSMC_Result_Failed;
 }
 
 int amdgpu_si_load_smc_ucode(struct amdgpu_device *adev, u32 limit)
@@ -249,7 +249,9 @@ int amdgpu_si_load_smc_ucode(struct amdgpu_device *adev, u32 limit)
 	ucode_size = le32_to_cpu(hdr->header.ucode_size_bytes);
 	src = (const u8 *)
 		(adev->pm.fw->data + le32_to_cpu(hdr->header.ucode_array_offset_bytes));
-	if (ucode_size & 3)
+	if ((ucode_start_address & 3) || (ucode_size & 3))
+		return -EINVAL;
+	if (ucode_start_address + ucode_size > limit)
 		return -EINVAL;
 
 	spin_lock_irqsave(&adev->reg.smc.lock, flags);
