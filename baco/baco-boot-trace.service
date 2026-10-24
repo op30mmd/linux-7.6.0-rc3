@@ -1,0 +1,10 @@
+[Unit]
+Description=Arm rpm runtime-PM tracepoints early at boot (BACO bring-up)
+After=systemd-journald.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 98304 > /sys/kernel/debug/tracing/buffer_size_kb && echo 1 > /sys/kernel/debug/tracing/events/rpm/enable && echo 1 > /sys/kernel/debug/tracing/tracing_on'
+
+[Install]
+WantedBy=multi-user.target
