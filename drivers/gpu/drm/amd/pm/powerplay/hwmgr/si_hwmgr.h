@@ -141,8 +141,15 @@ void si_smc_lock_fini(struct pp_hwmgr *hwmgr);
 #define SI_FDO_PWM_MODE_STATIC_RPM	5
 
 /* legacy R600_TEMP_RANGE_MIN/MAX thermal trip points, millidegrees */
-#define SI_TEMP_RANGE_MIN	(90 * 1000)	/* legacy low trip, unused by PowerPlay */
+#define SI_TEMP_RANGE_MIN	(90 * 1000)	/* legacy low trip */
 #define SI_TEMP_RANGE_MAX	(120 * 1000)
+
+/* Delay between the thermal interrupt and the software CTF check. The
+ * generic AMDGPU_SWCTF_EXTRA_DELAY (50 ms) is shorter than the thermal
+ * response of the die, the driver level thermal state needs that time
+ * to bring the temperature back down before the machine is powered off.
+ */
+#define SI_SWCTF_DELAY		1000
 
 enum si_dpm_auto_throttle_src {
 	SI_DPM_AUTO_THROTTLE_SRC_THERMAL,
@@ -523,6 +530,17 @@ struct si_hwmgr {
 	bool busy_running;
 	/* Thermal interrupt source registered with amdgpu_irq_add_id() */
 	struct amdgpu_irq_src thermal_irq;
+	/* Driver level thermal downclock, legacy si_dpm_process_interrupt()
+	 * -> amdgpu_dpm_thermal_work_handler(): the VBIOS state classified
+	 * ATOM_PPLIB_CLASSIFICATION_THERMAL is run while the die is above
+	 * the high trip point, the user state again once it cooled below
+	 * the low one. thermal_state_index points into hwmgr->ps (and the
+	 * pristine copy of it), -1 when the VBIOS has no such state.
+	 */
+	struct work_struct thermal_work;
+	bool thermal_active;
+	bool thermal_high_to_low;
+	int thermal_state_index;
 	/* SMC transaction lock, see struct si_smc_lock above. */
 	struct si_smc_lock smc_lock;
 	/* GPU-reset recovery from a wedged SMC, see si_schedule_gpu_reset().

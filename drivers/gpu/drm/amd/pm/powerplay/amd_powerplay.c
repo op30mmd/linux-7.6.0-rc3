@@ -150,13 +150,16 @@ static int pp_sw_init(struct amdgpu_ip_block *ip_block)
 	struct pp_hwmgr *hwmgr = adev->powerplay.pp_handle;
 	int ret = 0;
 
+	/* The work has to be ready before the backends register their
+	 * interrupt handlers: a thermal interrupt can arrive as soon as
+	 * they are registered and the handler arms this work.
+	 */
+	INIT_DELAYED_WORK(&hwmgr->swctf_delayed_work,
+			  pp_swctf_delayed_work_handler);
+
 	ret = hwmgr_sw_init(hwmgr);
 
 	pr_debug("powerplay sw init %s\n", ret ? "failed" : "successfully");
-
-	if (!ret)
-		INIT_DELAYED_WORK(&hwmgr->swctf_delayed_work,
-				  pp_swctf_delayed_work_handler);
 
 	return ret;
 }
@@ -1560,6 +1563,9 @@ static void pp_pm_compute_clocks(void *handle)
 	struct pp_hwmgr *hwmgr = handle;
 	struct amdgpu_device *adev = hwmgr->adev;
 
+	if (adev->in_runpm || adev->in_suspend)
+		return;
+
 	if (!adev->dc_enabled) {
 		amdgpu_dpm_get_display_cfg(adev);
 		pp_display_configuration_change(handle,
@@ -1580,6 +1586,37 @@ static void pp_dpm_notify_ac_dc(void *handle)
 
 	if (hwmgr->hwmgr_func->notify_ac_dc)
 		hwmgr->hwmgr_func->notify_ac_dc(hwmgr);
+}
+
+/* legacy si_dpm_print_power_state(): dump one power state. The SI
+ * backend passes a struct pp_power_state, the legacy backends an
+ * amdgpu_ps, so the state is handed over as an opaque pointer and the
+ * backend knows how to read it.
+ */
+static void pp_dpm_print_power_state(void *handle, void *ps)
+{
+	struct pp_hwmgr *hwmgr = handle;
+
+	if (!hwmgr || !hwmgr->pm_en)
+		return;
+
+	if (hwmgr->hwmgr_func->print_power_state)
+		hwmgr->hwmgr_func->print_power_state(hwmgr, ps);
+}
+
+/* legacy si_dpm_debugfs_print_current_performance_level(): the level
+ * the GPU runs on right now, for the amdgpu_debugfs_pm_info file.
+ */
+static void pp_dpm_debugfs_print_current_performance_level(void *handle,
+							struct seq_file *m)
+{
+	struct pp_hwmgr *hwmgr = handle;
+
+	if (!hwmgr || !hwmgr->pm_en)
+		return;
+
+	if (hwmgr->hwmgr_func->debugfs_print_current_performance_level)
+		hwmgr->hwmgr_func->debugfs_print_current_performance_level(hwmgr, m);
 }
 
 static const struct amd_pm_funcs pp_dpm_funcs = {
@@ -1647,4 +1684,7 @@ static const struct amd_pm_funcs pp_dpm_funcs = {
 	.get_smu_prv_buf_details = pp_get_prv_buffer_details,
 	.pm_compute_clocks = pp_pm_compute_clocks,
 	.notify_ac_dc = pp_dpm_notify_ac_dc,
+	.print_power_state = pp_dpm_print_power_state,
+	.debugfs_print_current_performance_level =
+		pp_dpm_debugfs_print_current_performance_level,
 };

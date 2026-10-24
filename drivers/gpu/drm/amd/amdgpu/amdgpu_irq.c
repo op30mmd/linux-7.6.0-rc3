@@ -204,7 +204,7 @@ static irqreturn_t amdgpu_irq_handler(int irq, void *arg)
 	irqreturn_t ret;
 
 	ret = amdgpu_ih_process(adev, &adev->irq.ih);
-	if (ret == IRQ_HANDLED)
+	if (ret == IRQ_HANDLED && atomic_read(&dev->dev->power.usage_count))
 		pm_runtime_mark_last_busy(dev->dev);
 
 	amdgpu_ras_interrupt_fatal_error_handler(adev);

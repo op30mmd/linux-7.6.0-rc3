@@ -571,6 +571,9 @@ void amdgpu_dpm_compute_clocks(struct amdgpu_device *adev)
 	if (!adev->pm.dpm_enabled)
 		return;
 
+	if (adev->in_runpm || adev->in_suspend)
+		return;
+
 	if (!pp_funcs->pm_compute_clocks)
 		return;
 

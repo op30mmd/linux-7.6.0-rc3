@@ -2843,7 +2843,8 @@ static int amdgpu_runtime_idle_check_display(struct device *dev)
 		struct drm_connector_list_iter iter;
 		int ret = 0;
 
-		if (amdgpu_runtime_pm != -2) {
+		if (amdgpu_runtime_pm != -2 &&
+		    adev->pm.rpm_mode != AMDGPU_RUNPM_BACO) {
 			/* XXX: Return busy if any displays are connected to avoid
 			 * possible display wakeups after runtime resume due to
 			 * hotplug events in case any displays were connected while
@@ -2998,7 +2999,13 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
 		/* nothing to do */
 	} else if ((adev->pm.rpm_mode == AMDGPU_RUNPM_BACO) ||
 			(adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)) {
-		amdgpu_device_baco_enter(adev);
+		pci_clear_master(pdev);
+		amdgpu_device_cache_pci_state(pdev);
+		dev_info(&pdev->dev, "runtime suspend: entering BACO\n");
+		ret = amdgpu_device_baco_enter(adev);
+		if (ret)
+			dev_err(&pdev->dev, "runtime suspend: BACO failed: %d\n",
+				ret);
 	}
 
 	dev_dbg(&pdev->dev, "asic/device is runtime suspended\n");
@@ -3052,7 +3059,13 @@ static int amdgpu_pmops_runtime_resume(struct device *dev)
 		pci_set_master(pdev);
 	} else if ((adev->pm.rpm_mode == AMDGPU_RUNPM_BACO) ||
 			(adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)) {
-		amdgpu_device_baco_exit(adev);
+		dev_info(&pdev->dev, "runtime resume: exiting BACO\n");
+		ret = amdgpu_device_baco_exit(adev);
+		if (ret)
+			dev_err(&pdev->dev, "runtime resume: BACO exit failed: %d\n",
+				ret);
+		amdgpu_device_load_pci_state(pdev);
+		pci_set_master(pdev);
 	}
 	ret = amdgpu_device_resume(drm_dev, false);
 	if (ret) {

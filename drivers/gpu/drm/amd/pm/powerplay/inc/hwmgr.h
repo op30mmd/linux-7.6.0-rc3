@@ -375,6 +375,13 @@ struct pp_hwmgr_func {
 	 */
 	void (*dump_state)(struct pp_hwmgr *hwmgr);
 	void (*print_state)(struct pp_hwmgr *hwmgr, struct drm_printer *p);
+	/* dump one power state (legacy si_dpm_print_power_state()) and the
+	 * performance level the GPU currently runs on (legacy
+	 * si_dpm_debugfs_print_current_performance_level())
+	 */
+	void (*print_power_state)(struct pp_hwmgr *hwmgr, const void *ps);
+	void (*debugfs_print_current_performance_level)(struct pp_hwmgr *hwmgr,
+							struct seq_file *m);
 };
 
 struct pp_table_func {
