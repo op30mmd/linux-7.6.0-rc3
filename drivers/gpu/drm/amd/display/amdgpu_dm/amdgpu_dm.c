@@ -1568,6 +1568,9 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
 	struct amdgpu_device *adev = ip_block->adev;
 	struct amdgpu_display_manager *dm = &adev->dm;
 
+	if (adev->in_runpm)
+		return 0;
+
 	if (amdgpu_in_reset(adev)) {
 		enum dc_status res;
 
@@ -1849,6 +1852,9 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 	struct dc_state *dc_state;
 	int i, r, j;
 	struct dc_commit_streams_params commit_params = {};
+
+	if (adev->in_runpm)
+		return 0;
 
 	if (dm->dc->caps.ips_support) {
 		if (!amdgpu_in_reset(adev))
@@ -5025,6 +5031,8 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 
 	trace_amdgpu_dm_atomic_commit_tail_begin(state);
 
+	pm_runtime_get_sync(dev->dev);
+
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_dp_mst_atomic_wait_for_dependencies(state);
 
@@ -5304,7 +5312,9 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 	 */
 	for (i = 0; i < crtc_disable_count; i++)
 		pm_runtime_put_autosuspend(dev->dev);
+
 	pm_runtime_mark_last_busy(dev->dev);
+	pm_runtime_put_autosuspend(dev->dev);
 
 	trace_amdgpu_dm_atomic_commit_tail_finish(state);
 }

@@ -76,6 +76,7 @@
 #include "amd_pcie.h"
 #include "atom.h"
 #include "smu_helper.h"
+#include "si_baco.h"
 #include "ivsrcid/ivsrcid_vislands30.h"
 #include "pptable.h"
 
@@ -436,6 +437,19 @@ static void si_busy_stop(struct pp_hwmgr *hwmgr);
  * declared before the init function.
  */
 static enum hrtimer_restart si_busy_tick(struct hrtimer *t);
+/* Put the VBIOS thermal state in place of the requested one, see
+ * si_apply_thermal_state() and its use in
+ * si_apply_state_adjust_rules().
+ */
+static void si_apply_thermal_state(struct pp_hwmgr *hwmgr,
+				   struct pp_power_state *request);
+/* The thermal work is queued from the interrupt handler, its handler
+ * is set up in si_hwmgr_backend_init().
+ */
+static void si_thermal_work_handler(struct work_struct *work);
+/* Dump one power state, see si_print_power_state().
+ */
+static void si_print_power_state(struct pp_hwmgr *hwmgr, const void *ps);
 
 /* ---- SMC transaction lock ----
  *
@@ -536,6 +550,7 @@ static int si_hwmgr_backend_fini(struct pp_hwmgr *hwmgr)
 		 * before freeing the backend that owns its work struct.
 		 */
 		cancel_work_sync(&data->gpu_reset_work);
+		cancel_work_sync(&data->thermal_work);
 		si_busy_stop(hwmgr);
 		kfree(data->pristine_ps);
 	}
@@ -578,6 +593,8 @@ static int si_hwmgr_backend_init(struct pp_hwmgr *hwmgr)
 		      HRTIMER_MODE_REL);
 	si_smc_lock_init(hwmgr);
 	INIT_WORK(&data->gpu_reset_work, si_gpu_reset_work);
+	INIT_WORK(&data->thermal_work, si_thermal_work_handler);
+	data->thermal_state_index = -1;
 
 	data->sys_pcie_mask =
 		adev->pm.pcie_gen_mask & CAIL_PCIE_LINK_SPEED_SUPPORT_MASK;
@@ -1024,15 +1041,22 @@ static int si_get_pp_table_entry(struct pp_hwmgr *hwmgr,
 					     ps->performance_level_count - 2 : 0];
 		hwmgr->pstate_sclk = pl->sclk / 100;
 		hwmgr->pstate_mclk = pl->mclk / 100;
-
-		/* make sure dc limits are valid (legacy si_dpm_init tail).
-		 * hwmgr_hw_init does the same check, but before the state
-		 * table is parsed, i.e. while the AC limit is still zero.
+	} else if (state->classification.ui_label == PP_StateUILabel_Battery) {
+		/* legacy si_parse_pplib_clock_info(): a state classified
+		 * ATOM_PPLIB_CLASSIFICATION_UI_BATTERY feeds the clock and
+		 * voltage limits that apply while the GPU runs on battery.
+		 * The limits are a maximum over all the states, so a limit
+		 * the VBIOS limit table already provided is kept.
 		 */
-		if ((hwmgr->dyn_state.max_clock_voltage_on_dc.sclk == 0) ||
-		    (hwmgr->dyn_state.max_clock_voltage_on_dc.mclk == 0))
-			hwmgr->dyn_state.max_clock_voltage_on_dc =
-				hwmgr->dyn_state.max_clock_voltage_on_ac;
+		pl = &ps->performance_levels[ps->performance_level_count - 1];
+		if (pl->sclk > hwmgr->dyn_state.max_clock_voltage_on_dc.sclk)
+			hwmgr->dyn_state.max_clock_voltage_on_dc.sclk = pl->sclk;
+		if (pl->mclk > hwmgr->dyn_state.max_clock_voltage_on_dc.mclk)
+			hwmgr->dyn_state.max_clock_voltage_on_dc.mclk = pl->mclk;
+		if (pl->vddc > hwmgr->dyn_state.max_clock_voltage_on_dc.vddc)
+			hwmgr->dyn_state.max_clock_voltage_on_dc.vddc = pl->vddc;
+		if (pl->vddci > hwmgr->dyn_state.max_clock_voltage_on_dc.vddci)
+			hwmgr->dyn_state.max_clock_voltage_on_dc.vddci = pl->vddci;
 	}
 
 	ps->vbios_level_count = ps->performance_level_count;
@@ -1446,6 +1470,16 @@ static int si_apply_state_adjust_rules(struct pp_hwmgr *hwmgr,
 	int i;
 
 	si_reseed_request_state(hwmgr, prequest_ps);
+
+	/* legacy POWER_STATE_TYPE_INTERNAL_THERMAL: while the die is too
+	 * hot the VBIOS thermal state is run instead of the user state.
+	 * The boot state is left alone: it is the state the GPU goes to
+	 * when it is suspended or the DPM is stopped.
+	 */
+	if (data->thermal_active && data->thermal_state_index >= 0 &&
+	    (!hwmgr->boot_ps || prequest_ps->id != hwmgr->boot_ps->id))
+		si_apply_thermal_state(hwmgr, prequest_ps);
+
 	ps = cast_phw_si_power_state(&prequest_ps->hardware);
 	if (!ps)
 		return -EINVAL;
@@ -2682,7 +2716,11 @@ static int si_disable_ulv(struct pp_hwmgr *hwmgr)
 
 static int si_notify_smc_display_change(struct pp_hwmgr *hwmgr, bool has_display)
 {
+	struct amdgpu_device *adev = hwmgr->adev;
 	PPSMC_Msg msg = has_display ? PPSMC_MSG_HasDisplay : PPSMC_MSG_NoDisplay;
+
+	if (adev->in_runpm || adev->in_suspend || !si_smc_is_running(hwmgr))
+		return 0;
 
 	return si_send_msg(hwmgr, msg) ? -EINVAL : 0;
 }
@@ -3429,10 +3467,124 @@ static int si_set_power_state_conditionally_enable_ulv(struct pp_hwmgr *hwmgr,
 /* ---- asic setup / DPM enable / disable (legacy si_dpm_setup_asic,
  *      si_dpm_enable, si_dpm_disable) ---- */
 
+/* The pp_power_state a hardware state belongs to: the SI state lives
+ * behind the .hardware member of the pp_power_state (see
+ * si_get_pp_table_entry()).
+ */
+static const struct pp_power_state *si_pp_state_of(const struct pp_hw_power_state *hw_ps)
+{
+	if (!hw_ps)
+		return NULL;
+
+	return (const struct pp_power_state *)
+		((const uint8_t *)hw_ps - offsetof(struct pp_power_state, hardware));
+}
+
+/* legacy amdgpu_dpm_pick_power_state(POWER_STATE_TYPE_INTERNAL_THERMAL):
+ * the VBIOS state classified ATOM_PPLIB_CLASSIFICATION_THERMAL. When the
+ * VBIOS has none, the legacy falls back to the ACPI state
+ * (legacy_dpm.c: THERMAL -> ACPI).
+ */
+static void si_find_thermal_state(struct pp_hwmgr *hwmgr)
+{
+	struct si_hwmgr *data = hwmgr->backend;
+	struct amdgpu_device *adev = hwmgr->adev;
+	struct pp_power_state *state;
+	const struct si_power_state *si_state;
+	unsigned int i;
+
+	if (!data)
+		return;
+
+	data->thermal_state_index = -1;
+
+	if (!hwmgr->ps || !hwmgr->ps_size || !hwmgr->num_ps)
+		return;
+
+	/* A state without performance levels cannot be run, the state
+	 * switch would fail with it.
+	 */
+	state = hwmgr->ps;
+	for (i = 0; i < hwmgr->num_ps; i++) {
+		si_state = cast_const_phw_si_power_state(&state->hardware);
+		if (si_state && si_state->performance_level_count &&
+		    (state->classification.flags & PP_StateClassificationFlag_Thermal)) {
+			data->thermal_state_index = i;
+			break;
+		}
+		state = (struct pp_power_state *)((unsigned long)state +
+						  hwmgr->ps_size);
+	}
+
+	if (data->thermal_state_index < 0) {
+		state = hwmgr->ps;
+		for (i = 0; i < hwmgr->num_ps; i++) {
+			si_state = cast_const_phw_si_power_state(&state->hardware);
+			if (si_state && si_state->performance_level_count &&
+			    (state->classification.flags & PP_StateClassificationFlag_ACPI)) {
+				data->thermal_state_index = i;
+				break;
+			}
+			state = (struct pp_power_state *)((unsigned long)state +
+							  hwmgr->ps_size);
+		}
+	}
+
+	if (data->thermal_state_index < 0) {
+		dev_warn(adev->dev, "si: no thermal state in the VBIOS, the driver level thermal downclock is not available\n");
+		return;
+	}
+
+	state = (struct pp_power_state *)((unsigned long)hwmgr->ps +
+					 (size_t)data->thermal_state_index * hwmgr->ps_size);
+	dev_info(adev->dev, "si: thermal state %u (class 0x%x, ui label %u)\n",
+		 data->thermal_state_index, state->classification.flags,
+		 state->classification.ui_label);
+}
+
+/* legacy POWER_STATE_TYPE_INTERNAL_THERMAL: while the die is too hot the
+ * VBIOS thermal state is run instead of the user state.
+ *
+ * Only the hardware part of the request state is replaced, its id stays
+ * the id of the user state, so that si_reseed_request_state() keeps
+ * re-seeding from the right table entry and the user state comes back
+ * unchanged when the die cooled down again.
+ */
+static void si_apply_thermal_state(struct pp_hwmgr *hwmgr,
+				   struct pp_power_state *request)
+{
+	struct si_hwmgr *data = hwmgr->backend;
+	const struct pp_power_state *thermal;
+
+	if (!data->pristine_ps)
+		return;
+
+	thermal = (const struct pp_power_state *)
+		((const uint8_t *)data->pristine_ps +
+		 (size_t)data->thermal_state_index * hwmgr->ps_size);
+
+	memcpy((uint8_t *)request + offsetof(struct pp_power_state, hardware),
+	       (const uint8_t *)thermal + offsetof(struct pp_power_state, hardware),
+	       hwmgr->ps_size - offsetof(struct pp_power_state, hardware));
+}
+
 static int si_setup_asic_task(struct pp_hwmgr *hwmgr)
 {
 	si_read_clock_registers(hwmgr);
 	si_enable_acpi_power_management(hwmgr);
+	si_find_thermal_state(hwmgr);
+
+	/* legacy si_dpm_init tail: make sure the DC limits are valid. The
+	 * VBIOS limit table and a battery classified state may have filled
+	 * them in already, only when nothing did the AC limits are used.
+	 * This has to run after the state table was parsed, the states are
+	 * where the battery limits come from.
+	 */
+	if ((hwmgr->dyn_state.max_clock_voltage_on_dc.sclk == 0) ||
+	    (hwmgr->dyn_state.max_clock_voltage_on_dc.mclk == 0))
+		hwmgr->dyn_state.max_clock_voltage_on_dc =
+			hwmgr->dyn_state.max_clock_voltage_on_ac;
+
 	return 0;
 }
 
@@ -3597,6 +3749,112 @@ static int si_cg_regs_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(si_cg_regs);
 
+/* legacy si_dpm_print_power_state(): dump one power state.
+ *
+ * The legacy backend dumped the states of the VBIOS table into the
+ * kernel log at init (amdgpu_pm_print_power_states()) and around every
+ * state switch. PowerPlay has no such dump, so the states are written
+ * to the debugfs file below and this hook prints the one state the
+ * framework asks for.
+ */
+static void si_print_power_state(struct pp_hwmgr *hwmgr, const void *ps)
+{
+	struct amdgpu_device *adev = hwmgr->adev;
+	const struct pp_power_state *state = ps;
+	const struct si_power_state *si_ps;
+	const struct si_performance_level *pl;
+	unsigned int i;
+
+	if (!state)
+		return;
+
+	si_ps = cast_const_phw_si_power_state(&state->hardware);
+	if (!si_ps)
+		return;
+
+	drm_dbg(adev_to_drm(adev), "\tuvd    vclk: %d dclk: %d\n",
+		si_ps->vclk, si_ps->dclk);
+	drm_dbg(adev_to_drm(adev), "\tvce    evclk: %d ecclk: %d\n",
+		si_ps->evclk, si_ps->ecclk);
+	for (i = 0; i < si_ps->performance_level_count; i++) {
+		pl = &si_ps->performance_levels[i];
+		drm_dbg(adev_to_drm(adev),
+			"\t\tpower level %u    sclk: %u mclk: %u vddc: %u vddci: %u pcie gen: %u\n",
+			i, pl->sclk, pl->mclk, pl->vddc, pl->vddci,
+			pl->pcie_gen + 1);
+	}
+}
+
+/* legacy si_dpm_debugfs_print_current_performance_level(): the level
+ * the GPU runs on right now.
+ */
+static void si_debugfs_print_current_performance_level(struct pp_hwmgr *hwmgr,
+							struct seq_file *m)
+{
+	const struct si_power_state *ps;
+	const struct si_performance_level *pl;
+	uint32_t current_index;
+
+	if (!hwmgr->current_ps)
+		return;
+
+	ps = cast_const_phw_si_power_state(&hwmgr->current_ps->hardware);
+	if (!ps)
+		return;
+
+	current_index = si_get_current_profile_index(hwmgr);
+	if (current_index >= ps->performance_level_count) {
+		seq_printf(m, "invalid dpm profile %u\n", current_index);
+		return;
+	}
+
+	pl = &ps->performance_levels[current_index];
+	seq_printf(m, "uvd    vclk: %d dclk: %d\n", ps->vclk, ps->dclk);
+	seq_printf(m, "vce    evclk: %d ecclk: %d\n", ps->evclk, ps->ecclk);
+	seq_printf(m, "power level %u    sclk: %u mclk: %u vddc: %u vddci: %u pcie gen: %u\n",
+		   current_index, pl->sclk, pl->mclk, pl->vddc, pl->vddci,
+		   pl->pcie_gen + 1);
+}
+
+/* The VBIOS state table, the equivalent of the state dump the legacy
+ * backend wrote into the kernel log at init.
+ */
+static int si_power_states_show(struct seq_file *m, void *unused)
+{
+	struct pp_hwmgr *hwmgr = m->private;
+	const struct pp_power_state *state;
+	const struct si_power_state *ps;
+	unsigned int i, j, states;
+
+	if (!hwmgr->ps || !hwmgr->ps_size)
+		return 0;
+
+	states = hwmgr->num_ps;
+	state = hwmgr->ps;
+	for (i = 0; i < states; i++) {
+		ps = cast_const_phw_si_power_state(&state->hardware);
+		if (ps) {
+			seq_printf(m, "state %u (ui label %u, class 0x%x, %u levels):\n",
+				   state->id, state->classification.ui_label,
+				   state->classification.flags,
+				   ps->performance_level_count);
+			for (j = 0; j < ps->performance_level_count; j++)
+				seq_printf(m,
+					"\tpower level %u    sclk: %u mclk: %u vddc: %u vddci: %u pcie gen: %u\n",
+					j, ps->performance_levels[j].sclk,
+					ps->performance_levels[j].mclk,
+					ps->performance_levels[j].vddc,
+					ps->performance_levels[j].vddci,
+					ps->performance_levels[j].pcie_gen + 1);
+		}
+		state = (const struct pp_power_state *)((unsigned long)state +
+						       hwmgr->ps_size);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(si_power_states);
+
 static void si_smc_debugfs_create(struct pp_hwmgr *hwmgr)
 {
 	struct si_hwmgr *data = hwmgr->backend;
@@ -3614,6 +3872,8 @@ static void si_smc_debugfs_create(struct pp_hwmgr *hwmgr)
 			    &si_sram_scan_fops);
 	debugfs_create_file("cg_regs", 0444, dir, hwmgr,
 			    &si_cg_regs_fops);
+	debugfs_create_file("power_states", 0444, dir, hwmgr,
+			    &si_power_states_fops);
 }
 
 static void si_smc_debugfs_remove(struct pp_hwmgr *hwmgr)
@@ -3824,7 +4084,16 @@ static int si_disable_dpm_tasks_locked(struct pp_hwmgr *hwmgr)
 
 static int si_disable_dpm_tasks(struct pp_hwmgr *hwmgr)
 {
+	struct si_hwmgr *data = hwmgr->backend;
 	int ret;
+
+	/* The thermal state belongs to the running DPM: drop it, so that
+	 * the next enable starts from the user state again. The work is
+	 * cancelled before the SMC lock is taken, it needs the lock itself
+	 * for the state switch it triggers.
+	 */
+	cancel_work_sync(&data->thermal_work);
+	data->thermal_active = false;
 
 	si_smc_lock(hwmgr);
 	ret = si_disable_dpm_tasks_locked(hwmgr);
@@ -3941,6 +4210,7 @@ static int si_set_power_state_tasks_locked(struct pp_hwmgr *hwmgr,
 					   const void *input)
 {
 	struct si_hwmgr *data = hwmgr->backend;
+	struct amdgpu_device *adev = hwmgr->adev;
 	const struct phm_set_power_state_input *states =
 		(const struct phm_set_power_state_input *)input;
 	const struct si_power_state *new_state =
@@ -3948,6 +4218,9 @@ static int si_set_power_state_tasks_locked(struct pp_hwmgr *hwmgr,
 	const struct si_power_state *old_state =
 		cast_const_phw_si_power_state(states->pcurrent_state);
 	int ret;
+
+	if (!adev->pm.dpm_enabled || adev->in_runpm || adev->in_suspend || !si_smc_is_running(hwmgr))
+		return 0;
 
 	if (!new_state || !old_state)
 		return -EINVAL;
@@ -3961,6 +4234,16 @@ static int si_set_power_state_tasks_locked(struct pp_hwmgr *hwmgr,
 		 old_state->performance_levels[old_state->performance_level_count - 1].mclk / 100,
 		 new_state->performance_levels[new_state->performance_level_count - 1].mclk / 100,
 		 old_state->performance_level_count, new_state->performance_level_count);
+
+	/* legacy amdgpu_dpm_change_power_state_locked(): in the debug mode
+	 * the states around the switch are dumped.
+	 */
+	if (amdgpu_dpm == 1) {
+		drm_dbg(adev_to_drm(adev), "switching from power state\n");
+		si_print_power_state(hwmgr, si_pp_state_of(states->pcurrent_state));
+		drm_dbg(adev_to_drm(adev), "switching to power state\n");
+		si_print_power_state(hwmgr, si_pp_state_of(states->pnew_state));
+	}
 
 	/* Snapshot before anything can fail. The snapshot answers "has the
 	 * SMC already been handed this display configuration", and the
@@ -4565,6 +4848,161 @@ static int si_uninitialize_thermal_controller(struct pp_hwmgr *hwmgr)
 	return 0;
 }
 
+/* ---- driver level thermal downclock (legacy si_dpm_process_interrupt()
+ * -> amdgpu_dpm_thermal_work_handler())
+ *
+ * The legacy backend watched the CG_TSS thermal interrupt: when the die
+ * crossed the high trip point (DIG_THERM_INTH, 120 C) the GPU was moved
+ * into the VBIOS state classified ATOM_PPLIB_CLASSIFICATION_THERMAL, and
+ * when it cooled below the low trip point (DIG_THERM_INTL, 90 C) the user
+ * state was restored. The DPM level was pinned to the lowest one of that
+ * state while it was in use.
+ *
+ * PowerPlay has no state table of its own, so the thermal state is taken
+ * from the VBIOS state table (hwmgr->ps) and put in place by
+ * si_apply_state_adjust_rules(), which replaces the hardware part of the
+ * request state with it. That keeps the thermal state in effect across
+ * the clock recomputes that follow it (every display configuration
+ * change re-seeds the request state), and leaves the state alone again
+ * as soon as the die is cool.
+ */
+
+static void si_thermal_work_handler(struct work_struct *work)
+{
+	struct si_hwmgr *data = container_of(work, struct si_hwmgr, thermal_work);
+	struct pp_hwmgr *hwmgr = data->hwmgr;
+	struct amdgpu_device *adev = hwmgr->adev;
+	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
+	bool thermal;
+	uint32_t temp, size = sizeof(temp);
+	int ret;
+
+	mutex_lock(&adev->pm.mutex);
+
+	if (!adev->pm.dpm_enabled) {
+		mutex_unlock(&adev->pm.mutex);
+		return;
+	}
+
+	/* The SMC is powered down while the GPU is suspended, there is
+	 * nothing to switch then.
+	 */
+	if (!si_smc_is_running(hwmgr)) {
+		mutex_unlock(&adev->pm.mutex);
+		return;
+	}
+
+	/* legacy amdgpu_dpm_thermal_work_handler(): the state starts out as
+	 * the thermal one and only falls back to the user state when the
+	 * die is below the low trip point (or when the sensor cannot be
+	 * read and the interrupt says the die is cooling down again).
+	 */
+	ret = hwmgr->hwmgr_func->read_sensor(hwmgr,
+					     AMDGPU_PP_SENSOR_GPU_TEMP,
+					     &temp, &size);
+	if (!ret)
+		thermal = temp >= SI_TEMP_RANGE_MIN;
+	else
+		thermal = !data->thermal_high_to_low;
+
+	if (thermal == data->thermal_active) {
+		mutex_unlock(&adev->pm.mutex);
+		return;
+	}
+
+	data->thermal_active = thermal;
+
+	dev_info(adev->dev, "si: %s the thermal state\n",
+		 thermal ? "entering" : "leaving");
+
+	/* Re-apply the states with the new thermal state in place. */
+	if (pp_funcs->pm_compute_clocks)
+		pp_funcs->pm_compute_clocks(adev->powerplay.pp_handle);
+
+	mutex_unlock(&adev->pm.mutex);
+}
+
+/* legacy si_dpm_set_interrupt_state(): mask the CG_TSS thermal
+ * interrupts while the source is disabled.
+ */
+static int si_irq_set(struct amdgpu_device *adev,
+		      struct amdgpu_irq_src *source,
+		      unsigned int type,
+		      enum amdgpu_interrupt_state state)
+{
+	struct pp_hwmgr *hwmgr = adev->powerplay.pp_handle;
+	uint32_t thermal_int;
+
+	switch (type) {
+	case AMDGPU_THERMAL_IRQ_LOW_TO_HIGH:
+		thermal_int = si_rreg(hwmgr, mmCG_THERMAL_INT);
+		if (state == AMDGPU_IRQ_STATE_DISABLE)
+			thermal_int |= CG_THERMAL_INT__THERM_INT_MASK_HIGH_MASK;
+		else
+			thermal_int &= ~CG_THERMAL_INT__THERM_INT_MASK_HIGH_MASK;
+		si_wreg(hwmgr, mmCG_THERMAL_INT, thermal_int);
+		break;
+	case AMDGPU_THERMAL_IRQ_HIGH_TO_LOW:
+		thermal_int = si_rreg(hwmgr, mmCG_THERMAL_INT);
+		if (state == AMDGPU_IRQ_STATE_DISABLE)
+			thermal_int |= CG_THERMAL_INT__THERM_INT_MASK_LOW_MASK;
+		else
+			thermal_int &= ~CG_THERMAL_INT__THERM_INT_MASK_LOW_MASK;
+		si_wreg(hwmgr, mmCG_THERMAL_INT, thermal_int);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+/* legacy si_dpm_process_interrupt(): the CG_TSS thermal interrupts drive
+ * the driver level thermal state.
+ *
+ * phm_irq_process() cannot be used here: it reports the high->low
+ * interrupt as an emergency, but with the legacy trip points in place
+ * that interrupt is the normal "the die cooled down again" event, and it
+ * would fire at every DPM enable while the GPU sits below 90 C. The
+ * software CTF backstop of phm_irq_process() is kept here.
+ */
+static int si_irq_process(struct amdgpu_device *adev,
+			  struct amdgpu_irq_src *source,
+			  struct amdgpu_iv_entry *entry)
+{
+	struct pp_hwmgr *hwmgr = adev->powerplay.pp_handle;
+	struct si_hwmgr *data = hwmgr->backend;
+
+	if (!entry || !data)
+		return -EINVAL;
+
+	switch (entry->src_id) {
+	case VISLANDS30_IV_SRCID_CG_TSS_THERMAL_LOW_TO_HIGH:
+		data->thermal_high_to_low = false;
+		/* Keep the software CTF as the last resort, but give the
+		 * thermal state below time to cool the die down first: the
+		 * CTF handler re-reads the temperature and only powers the
+		 * machine off when the die is still at the emergency level
+		 * after the delay. The generic 50 ms of
+		 * AMDGPU_SWCTF_EXTRA_DELAY is shorter than the thermal
+		 * response of the die, it would power the machine off right
+		 * after the downclock was applied.
+		 */
+		schedule_delayed_work(&hwmgr->swctf_delayed_work,
+				      msecs_to_jiffies(SI_SWCTF_DELAY));
+		schedule_work(&data->thermal_work);
+		break;
+	case VISLANDS30_IV_SRCID_CG_TSS_THERMAL_HIGH_TO_LOW:
+		data->thermal_high_to_low = true;
+		schedule_work(&data->thermal_work);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
 static int si_set_max_fan_pwm_output(struct pp_hwmgr *hwmgr,
 				     uint16_t us_max_fan_pwm)
 {
@@ -4582,18 +5020,18 @@ static int si_set_max_fan_rpm_output(struct pp_hwmgr *hwmgr,
 static int si_get_thermal_temperature_range(struct pp_hwmgr *hwmgr,
 					    struct PP_TemperatureRange *thermal_data)
 {
-	/* Legacy R600_TEMP_RANGE_MIN (90 C) was the low trip point for the
-	 * legacy thermal work item (drop back to the user state once cool).
-	 * PowerPlay has no consumer for it: with DIG_THERM_INTL at 90 C the
-	 * high->low interrupt fires at every DPM enable while the GPU sits at
-	 * 50 C and phm_irq_process() logs a spurious "GPU under temperature
-	 * range" emergency. Use 0 like smu7 so only the high trip is live.
+	/* Legacy R600_TEMP_RANGE_MIN (90 C) was the low trip point of the
+	 * legacy thermal work item: the GPU drops back to the user state
+	 * once the die cooled below it. The same trip point is programmed
+	 * here, si_irq_process() handles the interrupt that goes with it
+	 * (the legacy phm_irq_process() reported it as an emergency, which
+	 * it is not: it is the normal "the die is cool again" event).
 	 *
 	 * SI has a single CTF_TEMP sensor; report its trips under the
 	 * hotspot/mem names too so temp2/3 hwmon wires to the real
 	 * thresholds instead of unwired/stub values.
 	 */
-	thermal_data->min = 0;
+	thermal_data->min = SI_TEMP_RANGE_MIN;
 	thermal_data->max = SI_TEMP_RANGE_MAX;
 	thermal_data->edge_emergency_max = SI_TEMP_RANGE_MAX;
 	thermal_data->hotspot_min = 0;
@@ -5576,6 +6014,14 @@ static int si_force_dpm_level(struct pp_hwmgr *hwmgr,
 		return -EINVAL;
 	levels = ps->performance_level_count;
 
+	/* legacy amdgpu_dpm_change_power_state_locked(): while the thermal
+	 * state is in use the lowest performance level of that state is
+	 * pinned, the user's own level is only used again once the die
+	 * cooled down.
+	 */
+	if (data->thermal_active && level != AMD_DPM_FORCED_LEVEL_LOW)
+		level = AMD_DPM_FORCED_LEVEL_LOW;
+
 	pr_debug("si force dpm level %d (was %d), %u levels\n",
 		 level, hwmgr->dpm_level, levels);
 
@@ -5693,6 +6139,13 @@ static int si_set_power_limit(struct pp_hwmgr *hwmgr, uint32_t n)
 	data->od_tdp = adjust;
 
 	if (data->enable_power_containment) {
+		/* legacy si_dpm_set_power_limit(): with the SMC down there is
+		 * nothing to tell about the new limit, the value stays in the
+		 * driver and is applied when the SMC comes back.
+		 */
+		if (!si_smc_is_running(hwmgr))
+			return 0;
+
 		ret = si_power_control_set_level(hwmgr);
 		if (ret) {
 			data->od_tdp = prev_od_tdp;
@@ -5702,6 +6155,29 @@ static int si_set_power_limit(struct pp_hwmgr *hwmgr, uint32_t n)
 	}
 
 	return 0;
+}
+
+/* legacy si_notify_hw_of_powersource()
+ *
+ * Check if the platform already manages the AC/DC switch via dedicated
+ * GPIO. Otherwise the SMC notices DC by itself, but needs to be told
+ * about AC. Then recompute the clocks, the AC/DC state has its own
+ * clock and voltage limits.
+ */
+static void si_notify_ac_dc(struct pp_hwmgr *hwmgr)
+{
+	struct amdgpu_device *adev = hwmgr->adev;
+	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
+
+	if (adev->pm.ac_power &&
+	    phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
+			    PHM_PlatformCaps_AutomaticDCTransition)) {
+		if (si_send_msg(hwmgr, PPSMC_MSG_RunningOnAC))
+			pr_warn("si: the SMC did not accept the AC notification\n");
+	}
+
+	if (pp_funcs->pm_compute_clocks)
+		pp_funcs->pm_compute_clocks(adev->powerplay.pp_handle);
 }
 
 static void si_powergate_uvd(struct pp_hwmgr *hwmgr, bool bgate)
@@ -5718,14 +6194,16 @@ static void si_powergate_vce(struct pp_hwmgr *hwmgr, bool bgate)
 }
 
 static const struct amdgpu_irq_src_funcs si_irq_funcs = {
-	.process = phm_irq_process,
+	.set = si_irq_set,
+	.process = si_irq_process,
 };
 
 /* Legacy si_dpm_sw_init() owned IH src 230/231 (CG_TSS thermal
  * low->high / high->low, same ids as CI/VI); nothing else registers
  * them once the PowerPlay block replaces si_dpm, so an over-temperature
- * event would be dropped. phm_irq_process logs it and arms the SW CTF
- * check the way smu7 does. SI has no GPIO_19 hardware CTF interrupt.
+ * event would be dropped. si_irq_process() runs the driver level
+ * thermal state the legacy backend used and arms the SW CTF check the
+ * way smu7 does. SI has no GPIO_19 hardware CTF interrupt.
  */
 
 static int si_get_power_profile_mode(struct pp_hwmgr *hwmgr, char *buf)
@@ -5873,6 +6351,11 @@ static int si_register_irq_handlers(struct pp_hwmgr *hwmgr)
 
 	source = &data->thermal_irq;
 	source->funcs = &si_irq_funcs;
+	/* legacy si_dpm_set_irq_funcs(): the two CG_TSS thermal interrupts
+	 * are the two types of this source, so that amdgpu_irq can mask
+	 * them (si_irq_set) while the source is disabled.
+	 */
+	source->num_types = AMDGPU_THERMAL_IRQ_LAST;
 
 	amdgpu_irq_add_id((struct amdgpu_device *)hwmgr->adev,
 			  AMDGPU_IRQ_CLIENTID_LEGACY,
@@ -6536,6 +7019,93 @@ static void si_print_state(struct pp_hwmgr *hwmgr, struct drm_printer *p)
 	si_print_snapshot(hwmgr, p, &data->hang.snap, "hang");
 }
 
+/* ---- BACO (Bus Advanced Clock Off) ----
+ *
+ * Oland's ULP path: with the link in L1 and nothing depending on the GPU,
+ * firmware helps hold the PLLs/postmasters so the whole GPU can power off
+ * until something addresses it again (runtime pm) or a full reset is
+ * requested (reset_method=baco).
+ *
+ * The SI generation is driven by its own Windows engine: the Oland
+ * path in amdkmdag.sys is PhwSIslands (..\..\..\hwmgr\sislands\
+ * baco_sislands.c), not the PhwCIslands (Bonaire) engine the ci_baco.c
+ * tables were taken from.  The two differ in register space (smu_6
+ * GPIOPAD instead of smu_7_0_1; direct-MMIO SPLL/UPLL instead of the
+ * GCK_SMC_IND window), in the BACO_CNTL.BACO_HANG_PROTECTION_EN
+ * handshake that replaces CI's GCK index 0xC0300024 step, in the UPLL
+ * /VCEPLL shutdown phases CI lacks, and in a 1ms pause inside the exit
+ * table.  si_baco.c carries the Oland engine's tables instead.
+ *
+ * The command execution machinery (baco_program_registers) does plain
+ * MMIO R/W, which is what the Windows Oland path does too (no SMC
+ * message involved, unlike Tonga+).
+ */
+static int si_get_asic_baco_state(struct pp_hwmgr *hwmgr,
+				  enum BACO_STATE *state)
+{
+	return smu7_baco_get_state(hwmgr, state);
+}
+
+static int si_set_asic_baco_state(struct pp_hwmgr *hwmgr,
+				  enum BACO_STATE state)
+{
+	struct amdgpu_device *adev = hwmgr->adev;
+	enum BACO_STATE cur_state;
+	int r;
+
+	r = smu7_baco_get_state(hwmgr, &cur_state);
+	if (r) {
+		dev_err(adev->dev, "si: BACO state read failed: %d\n", r);
+		return r;
+	}
+
+	dev_info(adev->dev, "si: BACO request %d, current %d\n",
+		 state, cur_state);
+
+	if (cur_state == state) {
+		dev_info(adev->dev, "si: BACO already %s, skipping\n",
+			 state == BACO_STATE_IN ? "entered" : "exited");
+		return 0;
+	}
+
+	if (adev->asic_type != CHIP_OLAND)
+		/* the tables below hit the Oland/Sea Islands register
+		 * map (smu_6_0, gmc_6_0, dce_6_0, mmBACO_CNTL);
+		 * doing this by hand on other dies risks a dead GPU
+		 * instead of a mild power bug, so refuse. */
+		return -EINVAL;
+
+	r = si_baco_set_state(hwmgr, state);
+
+	if (!r)
+		dev_info(adev->dev, "si: BACO %s\n",
+			 state == BACO_STATE_IN ? "entered" : "exited");
+	else
+		dev_err(adev->dev, "si: BACO %s failed: %d\n",
+			state == BACO_STATE_IN ? "entry" : "exit", r);
+
+	return r;
+}
+
+static int si_get_bamaco_support(struct pp_hwmgr *hwmgr)
+{
+	struct amdgpu_device *adev = hwmgr->adev;
+	uint32_t reg;
+
+	if (adev->asic_type != CHIP_OLAND)
+		return 0;
+
+	/* Windows PhwSIslands_IsHwBACOPresent(): bit 0x20 of BIF dword
+	 * index 0x14d7 is the firmware-reported "BACO capable" flag
+	 * (asserts "Chip is not BACO Capable part." otherwise). That
+	 * register is not listed in the bif headers, so keep the
+	 * numeric dword index (MMIO 0x535c).
+	 */
+	reg = RREG32(0x14d7);
+
+	return (reg & 0x20) ? BACO_SUPPORT : 0;
+}
+
 static const struct pp_hwmgr_func si_hwmgr_funcs = {
 	.dump_state = si_dump_state,
 	.print_state = si_print_state,
@@ -6585,6 +7155,9 @@ static const struct pp_hwmgr_func si_hwmgr_funcs = {
 	.set_max_fan_rpm_output = si_set_max_fan_rpm_output,
 	.get_power_profile_mode = si_get_power_profile_mode,
 	.set_power_profile_mode = si_set_power_profile_mode,
+	.get_bamaco_support = si_get_bamaco_support,
+	.set_asic_baco_state = si_set_asic_baco_state,
+	.get_asic_baco_state = si_get_asic_baco_state,
 	.get_thermal_temperature_range = si_get_thermal_temperature_range,
 	.get_fan_speed_info = si_fan_ctrl_get_fan_speed_info,
 	.get_fan_speed_pwm = si_fan_ctrl_get_fan_speed_pwm,
@@ -6598,6 +7171,10 @@ static const struct pp_hwmgr_func si_hwmgr_funcs = {
 	.get_ppfeature_status = si_get_ppfeature_status,
 	.set_ppfeature_status = si_set_ppfeature_status,
 	.get_gpu_metrics = si_get_gpu_metrics,
+	.notify_ac_dc = si_notify_ac_dc,
+	.print_power_state = si_print_power_state,
+	.debugfs_print_current_performance_level =
+		si_debugfs_print_current_performance_level,
 };
 
 int si_init_function_pointers(struct pp_hwmgr *hwmgr)

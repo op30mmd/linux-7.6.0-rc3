@@ -1420,16 +1420,35 @@ static int si_gpu_pci_config_reset(struct amdgpu_device *adev)
 
 static int si_asic_supports_baco(struct amdgpu_device *adev)
 {
-	return 0;
+	switch (adev->asic_type) {
+	case CHIP_OLAND:
+		/* Oland runs the PowerPlay backend; the support is
+		 * answered by si_get_bamaco_support() from the
+		 * firmware-provided capability the Windows Oland
+		 * driver checks too (BIF dword 0x14d7, bit 0x2). */
+		return amdgpu_dpm_is_baco_supported(adev);
+	default:
+		return 0;
+	}
 }
 
 static enum amd_reset_method
 si_asic_reset_method(struct amdgpu_device *adev)
 {
-	if (amdgpu_reset_method == AMD_RESET_METHOD_PCI)
+	if (amdgpu_reset_method == AMD_RESET_METHOD_PCI ||
+	    amdgpu_reset_method == AMD_RESET_METHOD_LEGACY)
 		return amdgpu_reset_method;
-	else if (amdgpu_reset_method != AMD_RESET_METHOD_LEGACY &&
-		 amdgpu_reset_method != -1)
+
+	if (amdgpu_reset_method == AMD_RESET_METHOD_BACO) {
+		if (si_asic_supports_baco(adev))
+			return AMD_RESET_METHOD_BACO;
+
+		dev_warn(adev->dev,
+			 "BACO reset not supported, using legacy instead\n");
+		return AMD_RESET_METHOD_LEGACY;
+	}
+
+	if (amdgpu_reset_method != -1)
 		dev_warn(adev->dev, "Specified reset method:%d isn't supported, using AUTO instead.\n",
 			 amdgpu_reset_method);
 
@@ -1444,6 +1463,10 @@ static int si_asic_reset(struct amdgpu_device *adev)
 	case AMD_RESET_METHOD_PCI:
 		dev_info(adev->dev, "PCI reset\n");
 		r = amdgpu_device_pci_reset(adev);
+		break;
+	case AMD_RESET_METHOD_BACO:
+		dev_info(adev->dev, "BACO reset\n");
+		r = amdgpu_dpm_baco_reset(adev);
 		break;
 	default:
 		dev_info(adev->dev, "PCI CONFIG reset\n");
@@ -2740,9 +2763,9 @@ int si_set_ip_blocks(struct amdgpu_device *adev)
 		amdgpu_device_ip_block_add(adev, &si_common_ip_block);
 		amdgpu_device_ip_block_add(adev, &gmc_v6_0_ip_block);
 		amdgpu_device_ip_block_add(adev, &si_ih_ip_block);
+		si_add_smu_ip_block(adev);
 		amdgpu_device_ip_block_add(adev, &gfx_v6_0_ip_block);
 		amdgpu_device_ip_block_add(adev, &si_dma_ip_block);
-		si_add_smu_ip_block(adev);
 		if (adev->enable_virtual_display)
 			amdgpu_device_ip_block_add(adev, &amdgpu_vkms_ip_block);
 #if defined(CONFIG_DRM_AMD_DC) && defined(CONFIG_DRM_AMD_DC_SI)

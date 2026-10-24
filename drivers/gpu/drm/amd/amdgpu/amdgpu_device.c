@@ -772,6 +772,10 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 					dev_info(adev->dev, "Using BACO for runtime pm\n");
 				}
 			}
+
+			if (adev->pm.rpm_mode == AMDGPU_RUNPM_BACO ||
+			    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)
+				pm_runtime_allow(adev->dev);
 		}
 		break;
 	case 0:
@@ -1330,8 +1334,8 @@ bool amdgpu_device_need_post(struct amdgpu_device *adev)
 		return true;
 	}
 
-	/* bios scratch used on CIK+ */
-	if (adev->asic_type >= CHIP_BONAIRE)
+	/* bios scratch used on SI+ */
+	if (adev->asic_type >= CHIP_TAHITI)
 		return amdgpu_atombios_scratch_need_asic_init(adev);
 
 	/* check MEM_SIZE for older asics */
@@ -4845,7 +4849,7 @@ exit:
 
 	amdgpu_ras_resume(adev);
 
-	if (adev->mode_info.num_crtc) {
+	if (notify_clients && !adev->in_runpm && adev->mode_info.num_crtc) {
 		/*
 		 * Most of the connector probing functions try to acquire runtime pm
 		 * refs to ensure that the GPU is powered on when connector polling is
@@ -6255,15 +6259,23 @@ bool amdgpu_device_is_peer_accessible(struct amdgpu_device *adev,
 int amdgpu_device_baco_enter(struct amdgpu_device *adev)
 {
 	struct amdgpu_ras *ras = amdgpu_ras_get_context(adev);
+	int ret;
 
-	if (!amdgpu_device_supports_baco(adev))
+	if (!amdgpu_device_supports_baco(adev)) {
+		dev_info(adev->dev, "BACO enter: not supported (rpm_mode=%d)\n",
+			 adev->pm.rpm_mode);
 		return -ENOTSUPP;
+	}
 
 	if (ras && adev->ras_enabled &&
 	    adev->nbio.funcs->enable_doorbell_interrupt)
 		adev->nbio.funcs->enable_doorbell_interrupt(adev, false);
 
-	return amdgpu_dpm_baco_enter(adev);
+	ret = amdgpu_dpm_baco_enter(adev);
+	if (ret)
+		dev_err(adev->dev, "BACO enter failed: %d\n", ret);
+
+	return ret;
 }
 
 int amdgpu_device_baco_exit(struct amdgpu_device *adev)
