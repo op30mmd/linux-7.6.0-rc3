@@ -73,9 +73,9 @@ void si_smc_lock_fini(struct pp_hwmgr *hwmgr);
 #define SI_LEAKAGE_INDEX0		0xff01
 #define SI_MAX_LEAKAGE_COUNT		4
 #define SI_ULVVOLTAGECHANGEDELAY_DFLT	1687
-#define SI_CGULVPARAMETER_DFLT		0x00040035
+#define SI_CGULVPARAMETER_DFLT		0x00040200
 #define SI_CGULVCONTROL_DFLT		0x1f007550
-#define SI_VRC_DFLT			0xC000B3
+#define SI_VRC_DFLT			0x00C000B3
 #define SI_ASI_DFLT			1000		/* RV770_ASI_DFLT */
 #define SI_HASI_DFLT			400000		/* CYPRESS_HASI_DFLT */
 #define SI_DEFAULT_VCLK_FREQ		53300		/* 10 kHz */
@@ -457,6 +457,11 @@ struct si_hwmgr {
 	uint32_t od_sclk;
 	uint32_t od_mclk;
 	uint16_t od_vddc;
+	uint32_t od_sclk_levels[SI_MAX_HARDWARE_POWERLEVELS];
+	uint32_t od_mclk_levels[SI_MAX_HARDWARE_POWERLEVELS];
+	uint16_t od_vddc_levels[SI_MAX_HARDWARE_POWERLEVELS];
+	uint32_t od_levels_mask;
+	uint32_t medium_state_down_hyst_timeout;
 	/* amdgpu.si_dpm_quirks plus the per-board defaults, see si_hwmgr_backend_init */
 	unsigned int dpm_quirks;
 	/* pp_power_profile_mode: how hard the SMC is asked to chase activity.
@@ -498,25 +503,6 @@ struct si_hwmgr {
 	 */
 	uint32_t power_lta;
 	unsigned long power_lta_jiffies;
-	/* SMC firmware ActivityCounter/ClockCounter pair (Windows
-	 * CWDDEPM_GetGPUActivityCounter approach, see si_firmware_gpu_busy):
-	 * previous 64-bit samples plus the jiffies they were taken at, the
-	 * last percent derived from them, and whether the cache is live.
-	 * act_logged reports the one-time "counters online" notice with the
-	 * SRAM base they were found at.
-	 */
-	uint64_t act_prev_activity;
-	uint64_t act_prev_clock;
-	unsigned long act_prev_jiffies;
-	uint32_t act_last_busy;
-	uint32_t act_base;
-	bool act_valid;
-	bool act_logged;
-	bool act_probed;
-	/* GRBM hardware counter pair (see si_grbm_perf_busy): previous
-	 * 64-bit samples plus the jiffies they were taken at, the last
-	 * percent derived from them, and whether the cache is live.
-	 */
 	/* Background GUI_ACTIVE sampler (see si_busy_tick): the hrtimer is
 	 * the single writer, readers use lockless READ_ONCE/WRITE_ONCE.
 	 * busy_ewma is percent * 256 (8.8 fixed point); busy_running gates

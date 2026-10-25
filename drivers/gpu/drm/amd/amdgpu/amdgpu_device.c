@@ -774,8 +774,10 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 			}
 
 			if (adev->pm.rpm_mode == AMDGPU_RUNPM_BACO ||
-			    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)
+			    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO) {
+				pci_d3cold_enable(adev->pdev);
 				pm_runtime_allow(adev->dev);
+			}
 		}
 		break;
 	case 0:

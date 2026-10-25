@@ -450,6 +450,7 @@ static void si_thermal_work_handler(struct work_struct *work);
 /* Dump one power state, see si_print_power_state().
  */
 static void si_print_power_state(struct pp_hwmgr *hwmgr, const void *ps);
+static int si_dpm_get_temp(struct pp_hwmgr *hwmgr);
 
 /* ---- SMC transaction lock ----
  *
@@ -716,10 +717,14 @@ static int si_hwmgr_backend_init(struct pp_hwmgr *hwmgr)
 			phm_cap_set(hwmgr->platform_descriptor.platformCaps,
 				    PHM_PlatformCaps_PowerControl);
 		}
+		phm_cap_set(hwmgr->platform_descriptor.platformCaps,
+			    PHM_PlatformCaps_DisableSMUUVDHandshake);
 	}
+	data->medium_state_down_hyst_timeout = 0;
 	data->od_sclk = 0;
 	data->od_mclk = 0;
 	data->od_tdp = 0;
+	data->od_levels_mask = 0;
 	data->manual_level_mask = 0;
 
 	memcpy(data->profile, si_default_profiles, sizeof(data->profile));
@@ -1826,6 +1831,36 @@ static int si_apply_state_adjust_rules(struct pp_hwmgr *hwmgr,
 			pr_debug("si OD vddc: top -> %u mV (req %u mV)\n",
 				 vddc, data->od_vddc);
 		}
+		for (i = 0; i < top; i++) {
+			if (data->od_levels_mask & (1U << i)) {
+				if (data->od_sclk_levels[i]) {
+					uint32_t od_lvl_sclk = min(data->od_sclk_levels[i], (uint32_t)SI_OLAND_OD_SCLK_MAX);
+
+					ps->performance_levels[i].sclk = od_lvl_sclk;
+					if (data->od_vddc_levels[i]) {
+						ps->performance_levels[i].vddc = data->od_vddc_levels[i];
+					} else {
+						si_apply_voltage_dependency_rules(
+							dyn->vddc_dependency_on_sclk,
+							od_lvl_sclk, max_limits->vddc,
+							&ps->performance_levels[i].vddc);
+					}
+				}
+				if (data->od_mclk_levels[i]) {
+					uint32_t od_lvl_mclk = min(data->od_mclk_levels[i], (uint32_t)SI_OLAND_OD_MCLK_MAX);
+
+					ps->performance_levels[i].mclk = od_lvl_mclk;
+					si_apply_voltage_dependency_rules(
+						dyn->vddci_dependency_on_mclk,
+						od_lvl_mclk, max_limits->vddci,
+						&ps->performance_levels[i].vddci);
+					si_apply_voltage_dependency_rules(
+						dyn->vddc_dependency_on_mclk,
+						od_lvl_mclk, max_limits->vddc,
+						&ps->performance_levels[i].vddc);
+				}
+			}
+		}
 	}
 
 	/* The switching-disable flags are set for states that must not change
@@ -2192,19 +2227,6 @@ static int si_enable_mclk_control(struct pp_hwmgr *hwmgr, bool enable)
  * they catch every visible switch, so a wait here only ever costs time when
  * the SMC is observably mid-switch.
  */
-static bool si_smc_level_is_settled(struct pp_hwmgr *hwmgr, uint32_t *idx_out)
-{
-	uint32_t idx = si_rreg(hwmgr, mmTARGET_AND_CURRENT_PROFILE_INDEX);
-	uint32_t cur = (idx & TARGET_AND_CURRENT_PROFILE_INDEX__CURRENT_STATE_INDEX_MASK) >>
-		       TARGET_AND_CURRENT_PROFILE_INDEX__CURRENT_STATE_INDEX__SHIFT;
-	uint32_t req = si_rreg(hwmgr, mmMC_ARB_CG) & MC_ARB_CG__CG_ARB_REQ_MASK;
-
-	if (idx_out)
-		*idx_out = idx;
-
-	return cur == (idx & 0xf) && req == 0x09;
-}
-
 /* The SMC parks the memory controller on one of four clock/refresh sets
  * (F0..F3) when it changes DPM level; MC_ARB_CG's request field holds the
  * one it currently wants. Only si_copy_and_switch_arb_sets() programs that
@@ -2222,6 +2244,31 @@ static bool si_arbiter_request_is_sane(struct pp_hwmgr *hwmgr)
 		       MC_ARB_CG__CG_ARB_REQ_MASK;
 
 	return req >= MC_CG_ARB_FREQ_F0 && req <= MC_CG_ARB_FREQ_F3;
+}
+
+/* Wait for the SMC to finish the level switch it is currently executing.
+ *
+ * TARGET_AND_CURRENT_PROFILE_INDEX carries both halves: TARGET_STATE is the
+ * level the firmware was last asked for, CURRENT_STATE the one it has
+ * actually reached, and they differ for the whole duration of a switch.
+ * TARGET is not in smu_6_0_sh_mask.h, so the low nibble is spelled out
+ * directly.
+ *
+ * MC_ARB_CG[CG_ARB_REQ] is read alongside it: F0..F3 is what a healthy
+ * level switch leaves behind. When the switch is complete, target equals
+ * current and the arbiter request is sane (F0..F3, not 0x09).
+ */
+static bool si_smc_level_is_settled(struct pp_hwmgr *hwmgr, uint32_t *idx_out)
+{
+	uint32_t idx = si_rreg(hwmgr, mmTARGET_AND_CURRENT_PROFILE_INDEX);
+	uint32_t cur = (idx & TARGET_AND_CURRENT_PROFILE_INDEX__CURRENT_STATE_INDEX_MASK) >>
+		       TARGET_AND_CURRENT_PROFILE_INDEX__CURRENT_STATE_INDEX__SHIFT;
+	uint32_t req = si_rreg(hwmgr, mmMC_ARB_CG) & MC_ARB_CG__CG_ARB_REQ_MASK;
+
+	if (idx_out)
+		*idx_out = idx;
+
+	return cur == (idx & 0xf) && (req == 0x09 || si_arbiter_request_is_sane(hwmgr));
 }
 
 /* Record the level window the SMC is left with, so the next write can tell
@@ -2769,23 +2816,21 @@ static void si_program_ds_registers(struct pp_hwmgr *hwmgr)
 	struct amdgpu_device *adev = hwmgr->adev;
 	uint32_t tmp;
 
+	if (!data->sclk_deep_sleep)
+		return;
+
 	/* DEEP_SLEEP_CLK_SEL field should be 0x10 on tahiti A0 */
 	if (hwmgr->chip_id == CHIP_TAHITI && adev->rev_id == 0x0)
 		tmp = 0x10;
 	else
 		tmp = 0x1;
 
-	if (data->sclk_deep_sleep) {
-		si_wreg_p(hwmgr, mmMISC_CLK_CNTL,
-			  tmp << MISC_CLK_CNTL__DEEP_SLEEP_CLK_SEL__SHIFT,
-			  ~MISC_CLK_CNTL__DEEP_SLEEP_CLK_SEL_MASK);
-		si_wreg_p(hwmgr, mmCG_SPLL_AUTOSCALE_CNTL,
-			  CG_SPLL_AUTOSCALE_CNTL__AUTOSCALE_ON_SS_CLEAR_MASK,
-			  ~CG_SPLL_AUTOSCALE_CNTL__AUTOSCALE_ON_SS_CLEAR_MASK);
-	} else {
-		si_wreg_p(hwmgr, mmCG_SPLL_AUTOSCALE_CNTL, 0,
-			  ~CG_SPLL_AUTOSCALE_CNTL__AUTOSCALE_ON_SS_CLEAR_MASK);
-	}
+	si_wreg_p(hwmgr, mmMISC_CLK_CNTL,
+		  tmp << MISC_CLK_CNTL__DEEP_SLEEP_CLK_SEL__SHIFT,
+		  ~MISC_CLK_CNTL__DEEP_SLEEP_CLK_SEL_MASK);
+	si_wreg_p(hwmgr, mmCG_SPLL_AUTOSCALE_CNTL,
+		  1 << CG_SPLL_AUTOSCALE_CNTL__AUTOSCALE_ON_SS_CLEAR__SHIFT,
+		  ~(1 << CG_SPLL_AUTOSCALE_CNTL__AUTOSCALE_ON_SS_CLEAR__SHIFT));
 }
 
 /* legacy si_program_display_gap(), wired to display_config_changed */
@@ -3726,25 +3771,36 @@ DEFINE_SHOW_ATTRIBUTE(si_sram_scan);
 static int si_cg_regs_show(struct seq_file *m, void *unused)
 {
 	struct pp_hwmgr *hwmgr = m->private;
-	uint32_t addr, val;
-	uint32_t r1e5, r1ff, edi, ecx = 0, pct = 0;
+	struct si_hwmgr *data = hwmgr->backend;
 
-	r1e5 = si_rreg(hwmgr, 0x1e5);
-	r1ff = si_rreg(hwmgr, 0x1ff);
-	edi = r1ff & 0xffff;
-	if (edi && (r1e5 & 0x10))
-		ecx = r1e5 & 0xffff;
-	if (edi)
-		pct = ecx * 200 / edi;
-	if (pct > 100)
-		pct = 100;
-	seq_printf(m, "backend: powerplay si_hwmgr cg_regs sclk %u level %u busy %u formula %u (edi %#x ecx %#x r1e5 %#x r1ff %#x)\n",
+	seq_printf(m, "backend: powerplay si_hwmgr cg_regs sclk %u level %u busy %u\n",
 		   si_get_current_sclk(hwmgr), si_get_current_profile_index(hwmgr),
-		   si_get_gpu_busy(hwmgr), pct, edi, ecx, r1e5, r1ff);
-	for (addr = 0x1e0; addr <= 0x210; addr++) {
-		val = si_rreg(hwmgr, addr);
-		seq_printf(m, "%05x: %08x\n", addr * 4, val);
-	}
+		   si_get_gpu_busy(hwmgr));
+	seq_printf(m, "vrc: 0x%08x\n", data->vrc);
+	seq_printf(m, "cg_mult_thermal_status: 0x%08x (temp %d mC)\n",
+		   si_rreg(hwmgr, mmCG_MULT_THERMAL_STATUS), si_dpm_get_temp(hwmgr));
+	seq_printf(m, "cg_thermal_status: 0x%08x  cg_thermal_int: 0x%08x  cg_thermal_ctrl: 0x%08x\n",
+		   si_rreg(hwmgr, mmCG_THERMAL_STATUS),
+		   si_rreg(hwmgr, mmCG_THERMAL_INT),
+		   si_rreg(hwmgr, mmCG_THERMAL_CTRL));
+	seq_printf(m, "misc_clk_cntl: 0x%08x  cg_spll_autoscale_cntl: 0x%08x  general_pwrmgt: 0x%08x\n",
+		   si_rreg(hwmgr, mmMISC_CLK_CNTL),
+		   si_rreg(hwmgr, mmCG_SPLL_AUTOSCALE_CNTL),
+		   si_rreg(hwmgr, mmGENERAL_PWRMGT));
+	seq_printf(m, "state: dpm_level=%d thermal_active=%d thermal_state_idx=%d sclk_ds=%d dpm_running=%d manual_mask=0x%x\n",
+		   hwmgr->dpm_level, data->thermal_active, data->thermal_state_index,
+		   data->sclk_deep_sleep, smum_is_dpm_running(hwmgr), data->manual_level_mask);
+	seq_printf(m, "00780 (mmGENERAL_PWRMGT): %08x\n", si_rreg(hwmgr, mmGENERAL_PWRMGT));
+	seq_printf(m, "00784 (mmCG_TPC): %08x\n", si_rreg(hwmgr, mmCG_TPC));
+	seq_printf(m, "00788 (mmSCLK_PWRMGT_CNTL): %08x\n", si_rreg(hwmgr, mmSCLK_PWRMGT_CNTL));
+	seq_printf(m, "00798 (mmTARGET_AND_CURRENT_PROFILE_INDEX): %08x\n", si_rreg(hwmgr, mmTARGET_AND_CURRENT_PROFILE_INDEX));
+	seq_printf(m, "007bc (mmCG_FTV): %08x\n", si_rreg(hwmgr, mmCG_FTV));
+	seq_printf(m, "007c0 (mmCG_FFCT_0): %08x\n", si_rreg(hwmgr, mmCG_FFCT_0));
+	seq_printf(m, "007fc (mmCG_BSP): %08x\n", si_rreg(hwmgr, mmCG_BSP));
+	seq_printf(m, "00800 (mmCG_AT): %08x\n", si_rreg(hwmgr, mmCG_AT));
+	seq_printf(m, "00804 (mmCG_GIT): %08x\n", si_rreg(hwmgr, mmCG_GIT));
+	seq_printf(m, "0080c (mmCG_SSP): %08x\n", si_rreg(hwmgr, mmCG_SSP));
+	seq_printf(m, "00828 (mmCG_DISPLAY_GAP_CNTL): %08x\n", si_rreg(hwmgr, mmCG_DISPLAY_GAP_CNTL));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(si_cg_regs);
@@ -3939,17 +3995,6 @@ static int si_enable_dpm_tasks_locked(struct pp_hwmgr *hwmgr)
 	if (ret) {
 		pr_err("si_process_firmware_header failed\n");
 		return ret;
-	}
-	/* A level switch that died half-way leaves the memory controller
-	 * parked on an arbiter set the driver never programmed. The MC is not
-	 * reset by a GPU reset, so unwind an unknown arbiter request back to
-	 * F0 (which preserves boot timings) before copying F0 -> F1.
-	 */
-	if (!si_arbiter_request_is_sane(hwmgr)) {
-		pr_err("si: MC arbiter parked on an unknown set, forcing F0\n");
-		si_wreg_p(hwmgr, mmMC_ARB_CG,
-			  MC_CG_ARB_FREQ_F0 << MC_ARB_CG__CG_ARB_REQ__SHIFT,
-			  ~MC_ARB_CG__CG_ARB_REQ_MASK);
 	}
 	ret = si_smc_initial_switch_from_arb_f0_to_f1(hwmgr);
 	if (ret) {
@@ -5109,143 +5154,6 @@ static uint32_t si_get_current_sclk(struct pp_hwmgr *hwmgr)
 	return (uint32_t)tmp;
 }
 
-/* SMC firmware ActivityCounter/ClockCounter pair (Windows approach).
- *
- * Windows amdkmdag PEM_CWDDEPM_GetGPUActivityCounter (eventmgr/cwddepm.c,
- * "<GetGPUActivityCounter> Activity Counter %u, Clock Counter %u") does
- * not sample GRBM_STATUS. Its SI vtable (slot [hwMgr+0x1860]) reads two
- * 64-bit free-running counters from SMC SRAM through mmSMC_IND_INDEX_0 /
- * DATA_0: a DWORD base pointer at SI_SMC_ACT_BASE_PTR_ADDR, then
- * ClockCounter at base+8 (HI) / base+0xc (LO) and ActivityCounter at
- * base+0x10 (HI) / base+0x14 (LO). Load % is 100 * dActivity / dClock
- * between samples. The same busy/total signal drives the SMC's own aT
- * DPM thresholds, so this agrees with hardware by construction.
- *
- * The base pointer lives past Linux's SI_SMC_RAM_END (0x20000), so probe
- * with SI_SMC_ACT_PROBE_LIMIT; INDEX/DATA reads are HW-safe and the
- * validation below (aligned nonzero base in range, both reads succeed)
- * plus the delta math (nonzero clock delta, clamp 0..100) keeps garbage
- * from surfacing. Anything unexpected falls back to GRBM sampling.
- */
-#define SI_SMC_ACT_BASE_PTR_ADDR	0x2006c
-#define SI_SMC_ACT_CLK_HI_OFF		0x8
-#define SI_SMC_ACT_CLK_LO_OFF		0xc
-#define SI_SMC_ACT_GFX_HI_OFF		0x10
-#define SI_SMC_ACT_GFX_LO_OFF		0x14
-#define SI_SMC_ACT_PROBE_LIMIT		0x40000
-
-static bool si_smc_read_activity_counters(struct pp_hwmgr *hwmgr,
-					  uint64_t *activity, uint64_t *clock,
-					  uint32_t *base_out)
-{
-	struct si_smumgr *smu_data = hwmgr->smu_backend;
-	uint32_t base, hi, lo;
-	uint64_t clk, act;
-
-	if (base_out)
-		*base_out = 0;
-	if (!smu_data)
-		return false;
-	if (si_smc_read_sram_dword(hwmgr, SI_SMC_ACT_BASE_PTR_ADDR, &base,
-				   SI_SMC_ACT_PROBE_LIMIT))
-		return false;
-	if (base_out)
-		*base_out = base;
-	if (!base || (base & 3) || base > SI_SMC_ACT_PROBE_LIMIT - 0x18)
-		return false;
-	if (si_smc_read_sram_dword(hwmgr, base + SI_SMC_ACT_CLK_HI_OFF, &hi,
-				   SI_SMC_ACT_PROBE_LIMIT) ||
-	    si_smc_read_sram_dword(hwmgr, base + SI_SMC_ACT_CLK_LO_OFF, &lo,
-				   SI_SMC_ACT_PROBE_LIMIT))
-		return false;
-	clk = ((uint64_t)hi << 32) | lo;
-	if (si_smc_read_sram_dword(hwmgr, base + SI_SMC_ACT_GFX_HI_OFF, &hi,
-				   SI_SMC_ACT_PROBE_LIMIT) ||
-	    si_smc_read_sram_dword(hwmgr, base + SI_SMC_ACT_GFX_LO_OFF, &lo,
-				   SI_SMC_ACT_PROBE_LIMIT))
-		return false;
-	act = ((uint64_t)hi << 32) | lo;
-	*clock = clk;
-	*activity = act;
-	if (base_out)
-		*base_out = base;
-	return true;
-}
-
-/* GFX busy % from the SMC firmware counters, Windows-style. Deltas are
- * unsigned so a 64-bit wrap is harmless; a zero clock delta (back-to-back
- * reads faster than the firmware ticks, or stalled counters) and any
- * reseed (first sample, or >30s since the last one like power_lta) report
- * !ok so the caller falls back to GRBM sampling instead of guessing.
- */
-static uint32_t si_firmware_gpu_busy(struct pp_hwmgr *hwmgr, bool *ok)
-{
-	struct si_hwmgr *data = hwmgr->backend;
-	struct amdgpu_device *adev = hwmgr->adev;
-	uint64_t act, clk, dact, dclk;
-	unsigned long now = jiffies;
-	uint32_t base, pct;
-
-	*ok = false;
-	if (!si_smc_read_activity_counters(hwmgr, &act, &clk, &base)) {
-		if (!data->act_probed) {
-			uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-
-			data->act_probed = true;
-			/* Neighbors of the base pointer: any nonzero word
-			 * proves the 0x20000+ window is mapped SRAM (and the
-			 * slot merely empty); all-zero means unmapped.
-			 */
-			si_smc_read_sram_dword(hwmgr, 0x20000, &w0,
-					       SI_SMC_ACT_PROBE_LIMIT);
-			si_smc_read_sram_dword(hwmgr, 0x20014, &w1,
-					       SI_SMC_ACT_PROBE_LIMIT);
-			si_smc_read_sram_dword(hwmgr, 0x20048, &w2,
-					       SI_SMC_ACT_PROBE_LIMIT);
-			si_smc_read_sram_dword(hwmgr, 0x20070, &w3,
-					       SI_SMC_ACT_PROBE_LIMIT);
-			dev_info(adev->dev,
-				 "si: no SMC activity counters (base %#x; neighbors 20000:%#x 20014:%#x 20048:%#x 20070:%#x)\n",
-				 base, w0, w1, w2, w3);
-		}
-		return 0;
-	}
-	if (!data->act_probed) {
-		data->act_probed = true;
-		dev_info(adev->dev,
-			 "si: SMC activity probe base %#x clk %#llx act %#llx\n",
-			 base, clk, act);
-	}
-	if (!data->act_valid ||
-	    time_after(now, data->act_prev_jiffies + 30 * HZ)) {
-		data->act_prev_activity = act;
-		data->act_prev_clock = clk;
-		data->act_prev_jiffies = now;
-		data->act_valid = true;
-		if (!data->act_logged) {
-			data->act_logged = true;
-			data->act_base = base;
-			dev_info(adev->dev,
-				 "si: SMC activity counters online at base %#x\n",
-				 base);
-		}
-		return 0;
-	}
-	dact = act - data->act_prev_activity;
-	dclk = clk - data->act_prev_clock;
-	data->act_prev_activity = act;
-	data->act_prev_clock = clk;
-	data->act_prev_jiffies = now;
-	if (!dclk)
-		return 0;
-	pct = (uint32_t)div64_u64(dact * 100, dclk);
-	if (pct > 100)
-		pct = 100;
-	data->act_last_busy = pct;
-	*ok = true;
-	return pct;
-}
-
 /* Background GUI_ACTIVE sampler.
  *
  * No usable hardware load counter exists on this Oland (GRBM perf
@@ -5395,9 +5303,6 @@ static uint32_t si_get_gpu_busy(struct pp_hwmgr *hwmgr)
 	bool ok;
 	uint32_t busy = si_ewma_gpu_busy(hwmgr, &ok);
 
-	if (ok)
-		return busy;
-	busy = si_firmware_gpu_busy(hwmgr, &ok);
 	if (ok)
 		return busy;
 	return si_measure_gpu_busy(hwmgr);
@@ -5811,6 +5716,10 @@ static int si_odn_edit_dpm_table(struct pp_hwmgr *hwmgr,
 		data->od_sclk = 0;
 		data->od_mclk = 0;
 		data->od_vddc = 0;
+		memset(data->od_sclk_levels, 0, sizeof(data->od_sclk_levels));
+		memset(data->od_mclk_levels, 0, sizeof(data->od_mclk_levels));
+		memset(data->od_vddc_levels, 0, sizeof(data->od_vddc_levels));
+		data->od_levels_mask = 0;
 		return 0;
 	case PP_OD_COMMIT_DPM_TABLE:
 		return 0;
@@ -5830,10 +5739,11 @@ static int si_odn_edit_dpm_table(struct pp_hwmgr *hwmgr,
 		return -EINVAL;
 	top = ps->performance_level_count - 1;
 
-	if (input[0] != top) {
-		pr_info("SI OD can only edit the top level (%u)\n", top);
+	if (input[0] < 0 || input[0] >= ps->performance_level_count) {
+		pr_info("SI OD level %ld out of range (0..%u)\n", input[0], top);
 		return -EINVAL;
 	}
+	uint32_t level_idx = (uint32_t)input[0];
 	if (input[1] <= 0 || input[1] > SI_OLAND_OD_MCLK_MAX / 100)
 		return -EINVAL;
 	clk = (uint32_t)input[1] * 100;
@@ -5848,22 +5758,30 @@ static int si_odn_edit_dpm_table(struct pp_hwmgr *hwmgr,
 
 			if (input[2] < min_vddc || input[2] > max_vddc)
 				return -EINVAL;
-			data->od_vddc = (uint16_t)input[2];
+			data->od_vddc_levels[level_idx] = (uint16_t)input[2];
+			if (level_idx == top)
+				data->od_vddc = (uint16_t)input[2];
 		}
 		if (clk < ps->performance_levels[0].sclk ||
 		    clk > SI_OLAND_OD_SCLK_MAX)
 			return -EINVAL;
-		data->od_sclk = clk;
+		data->od_sclk_levels[level_idx] = clk;
+		data->od_levels_mask |= (1U << level_idx);
+		if (level_idx == top)
+			data->od_sclk = clk;
 	} else {
-		if (size == 3 && input[2] != ps->performance_levels[top].vddci)
+		if (size == 3 && input[2] != ps->performance_levels[level_idx].vddci)
 			return -EINVAL;
 		if (clk < ps->performance_levels[0].mclk)
 			return -EINVAL;
-		data->od_mclk = clk;
+		data->od_mclk_levels[level_idx] = clk;
+		data->od_levels_mask |= (1U << level_idx);
+		if (level_idx == top)
+			data->od_mclk = clk;
 	}
 	pr_debug("si OD edit %s level %u -> %u MHz (od_sclk %u od_mclk %u)\n",
 		 type == PP_OD_EDIT_SCLK_VDDC_TABLE ? "sclk" : "mclk",
-		 top, clk / 100, data->od_sclk / 100, data->od_mclk / 100);
+		 level_idx, clk / 100, data->od_sclk / 100, data->od_mclk / 100);
 
 	return 0;
 }
@@ -6629,8 +6547,11 @@ static int si_set_ppfeature_status(struct pp_hwmgr *hwmgr, uint64_t new_mask)
 		bool en = !!(new_mask & BIT_ULL(SI_PP_FEATURE_SCLK_DEEP_SLEEP_BIT));
 
 		data->sclk_deep_sleep = en;
-		if (smum_is_dpm_running(hwmgr))
-			si_program_ds_registers(hwmgr);
+		/* SCLK deep sleep registers (MISC_CLK_CNTL and CG_SPLL_AUTOSCALE_CNTL)
+		 * are static PLL/clock configurations initialized at DPM startup.
+		 * Rewriting them dynamically at runtime while the SPLL and SMC are active
+		 * glitches the clock gating block.
+		 */
 	}
 	if ((diff & BIT_ULL(SI_PP_FEATURE_POWER_CONTAINMENT_BIT)) && ps) {
 		bool en = !!(new_mask & BIT_ULL(SI_PP_FEATURE_POWER_CONTAINMENT_BIT));
@@ -6680,6 +6601,15 @@ static int si_set_ppfeature_status(struct pp_hwmgr *hwmgr, uint64_t new_mask)
 			data->enable_dte = en;
 		else if (!ret)
 			ret = r;
+	}
+	if (diff & BIT_ULL(SI_PP_FEATURE_SQ_RAMPING_BIT)) {
+		bool en = !!(new_mask & BIT_ULL(SI_PP_FEATURE_SQ_RAMPING_BIT));
+
+		data->enable_sq_ramping = en;
+		if (en)
+			phm_cap_set(hwmgr->platform_descriptor.platformCaps, PHM_PlatformCaps_SQRamping);
+		else
+			phm_cap_unset(hwmgr->platform_descriptor.platformCaps, PHM_PlatformCaps_SQRamping);
 	}
 
 	si_smc_unlock(hwmgr);
@@ -7094,6 +7024,10 @@ static int si_get_bamaco_support(struct pp_hwmgr *hwmgr)
 
 	if (adev->asic_type != CHIP_OLAND)
 		return 0;
+
+	/* Windows OEM quirk for Oland 0x6611 rev 0x87: always reports BACO capability */
+	if (adev->pdev->device == 0x6611 && adev->pdev->revision == 0x87)
+		return BACO_SUPPORT;
 
 	/* Windows PhwSIslands_IsHwBACOPresent(): bit 0x20 of BIF dword
 	 * index 0x14d7 is the firmware-reported "BACO capable" flag

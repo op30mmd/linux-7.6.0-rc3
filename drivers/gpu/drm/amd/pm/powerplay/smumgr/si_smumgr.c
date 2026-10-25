@@ -1963,8 +1963,16 @@ static int si_init_smc_table(struct pp_hwmgr *hwmgr)
 	}
 
 	if (phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
-			    PHM_PlatformCaps_AutomaticDCTransition))
+			    PHM_PlatformCaps_AutomaticDCTransition)) {
 		table->systemFlags |= PPSMC_SYSTEMFLAG_GPIO_DC;
+		if (adev->flags & AMD_IS_MOBILITY) {
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_ac_dc_hysteresis_low, 0x2c);
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_ac_dc_hysteresis_high, 0x32);
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_ac_dc_enable, 1);
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_ac_dc_timer, 0x20fdf);
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_ac_dc_debounce, 0x14);
+		}
+	}
 
 	if (phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
 			    PHM_PlatformCaps_RegulatorHot)) {
@@ -2019,12 +2027,12 @@ static int si_init_smc_table(struct pp_hwmgr *hwmgr)
 
 		si_wreg(hwmgr, mmCG_ULV_CONTROL, ulv->cg_ulv_control);
 		si_wreg(hwmgr, mmCG_ULV_PARAMETER, ulv->cg_ulv_parameter);
-
-		lane_width = amdgpu_get_pcie_lanes(adev);
-		si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_non_ulv_pcie_link_width, lane_width);
 	} else {
 		table->ULVState = table->initialState;
 	}
+
+	lane_width = amdgpu_get_pcie_lanes(adev);
+	si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_non_ulv_pcie_link_width, lane_width);
 
 	return si_smc_copy_bytes(hwmgr, smu_data->state_table_start,
 				 (uint8_t *)table, sizeof(SISLANDS_SMC_STATETABLE),
@@ -2598,7 +2606,9 @@ static int si_convert_power_state_to_smc(struct pp_hwmgr *hwmgr,
 
 	if (state->vclk && state->dclk) {
 		data->uvd_enabled = true;
-		if (data->smu_uvd_hs)
+		if (data->smu_uvd_hs &&
+		    !phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
+				     PHM_PlatformCaps_DisableSMUUVDHandshake))
 			smc_state->flags |= PPSMC_SWSTATE_FLAG_UVD;
 	} else {
 		data->uvd_enabled = false;
@@ -2638,6 +2648,10 @@ static int si_convert_power_state_to_smc(struct pp_hwmgr *hwmgr,
 			smc_state->levels[i].ACIndex = SISLANDS_MCREGISTERTABLE_FIRST_DRIVERSTATE_SLOT + i;
 		else
 			smc_state->levels[i].ACIndex = 0;
+
+		if (i == 1 && data->medium_state_down_hyst_timeout)
+			smc_state->levels[1].reserved[1] =
+				cpu_to_be32(data->medium_state_down_hyst_timeout);
 
 		smc_state->levelCount++;
 	}

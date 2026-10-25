@@ -286,10 +286,12 @@ static int amdgpu_cgs_get_firmware_info(struct cgs_device *cgs_device,
 				      (adev->pdev->device == 0x6605) ||
 				      (adev->pdev->device == 0x6610))) ||
 				    ((adev->pdev->revision == 0x83) &&
-				     (adev->pdev->device == 0x6610)))
+				     (adev->pdev->device == 0x6610))) {
+					info->is_kicker = true;
 					fw_name = "oland_k_smc.bin";
-				else
+				} else {
 					fw_name = "oland_smc.bin";
+				}
 				break;
 			case CHIP_HAINAN:
 				if (((adev->pdev->revision == 0x81) &&
