@@ -139,14 +139,20 @@ static const struct baco_cmd_entry si_enter_baco_tbl[] = {
 
 #define BACO_CNTL__PWRGOOD_MASK  BACO_CNTL__PWRGOOD_GPIO_MASK+BACO_CNTL__PWRGOOD_MEM_MASK+BACO_CNTL__PWRGOOD_DVO_MASK
 
-static const struct baco_cmd_entry si_exit_baco_tbl[] = {
+static const struct baco_cmd_entry si_exit_baco_pre_pwrgood_tbl[] = {
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_RESET_EN_MASK, BACO_CNTL__BACO_RESET_EN__SHIFT, 0, 0x01 },
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_BCLK_OFF_MASK,           BACO_CNTL__BACO_BCLK_OFF__SHIFT, 0, 0x00 },
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_POWER_OFF_MASK,          BACO_CNTL__BACO_POWER_OFF__SHIFT, 0, 0x00 },
 	{ CMD_DELAY_MS, 0, 0, 0, 20, 0 },
 	{ CMD_WAITFOR, mmBACO_CNTL, BACO_CNTL__PWRGOOD_BF_MASK, 0, 0xffffffff, 0x200 },
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_ISO_DIS_MASK, BACO_CNTL__BACO_ISO_DIS__SHIFT, 0, 0x01 },
+};
+
+static const struct baco_cmd_entry si_exit_baco_pwrgood_tbl[] = {
 	{ CMD_WAITFOR, mmBACO_CNTL, BACO_CNTL__PWRGOOD_MASK, 0, 5, 0x1c00 },
+};
+
+static const struct baco_cmd_entry si_exit_baco_post_pwrgood_tbl[] = {
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_ANA_ISO_DIS_MASK, BACO_CNTL__BACO_ANA_ISO_DIS__SHIFT, 0, 0x01 },
 	{ CMD_DELAY_MS, 0, 0, 0, 1, 0 },
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_RESET_EN_MASK, BACO_CNTL__BACO_RESET_EN__SHIFT, 0, 0x00 },
@@ -155,6 +161,27 @@ static const struct baco_cmd_entry si_exit_baco_tbl[] = {
 	{ CMD_READMODIFYWRITE, mmBACO_CNTL, BACO_CNTL__BACO_EN_MASK, BACO_CNTL__BACO_EN__SHIFT, 0, 0x00 },
 	{ CMD_WAITFOR, mmBACO_CNTL, BACO_CNTL__BACO_MODE_MASK, 0, 0xffffffff, 0x00 }
 };
+
+static void si_baco_leakage_voltage_workaround(struct pp_hwmgr *hwmgr)
+{
+	struct amdgpu_device *adev = (struct amdgpu_device *)(hwmgr->adev);
+	uint32_t val;
+
+	dev_warn(adev->dev, "si: BACO exit PWRGOOD timed out, pulsing BACO_POWER_OFF (PhwSIslands_LeakageVoltageWorkAround)\n");
+
+	val = RREG32(mmBACO_CNTL);
+	WREG32(mmBACO_CNTL, val | BACO_CNTL__BACO_POWER_OFF_MASK);
+	val = RREG32(mmBACO_CNTL);
+	if (!(val & BACO_CNTL__BACO_POWER_OFF_MASK))
+		dev_warn(adev->dev, "si: failed to set BACO_POWER_OFF\n");
+
+	WREG32(mmBACO_CNTL, val & ~BACO_CNTL__BACO_POWER_OFF_MASK);
+	val = RREG32(mmBACO_CNTL);
+	if (val & BACO_CNTL__BACO_POWER_OFF_MASK)
+		dev_warn(adev->dev, "si: failed to clear BACO_POWER_OFF\n");
+
+	msleep(20);
+}
 
 static const struct baco_cmd_entry si_clean_baco_tbl[] = {
 	{ CMD_WRITE, mmBIOS_SCRATCH_6, 0, 0, 0, 0 },
@@ -189,11 +216,22 @@ int si_baco_set_state(struct pp_hwmgr *hwmgr, enum BACO_STATE state)
 		 * same dwell with a timer) */
 		msleep(20);
 		/* Execute Hardware BACO exit sequence */
-		if (baco_program_registers(hwmgr, si_exit_baco_tbl,
-					   ARRAY_SIZE(si_exit_baco_tbl))) {
-			if (baco_program_registers(hwmgr, si_clean_baco_tbl,
-						   ARRAY_SIZE(si_clean_baco_tbl)))
-				return 0;
+		if (baco_program_registers(hwmgr, si_exit_baco_pre_pwrgood_tbl,
+					   ARRAY_SIZE(si_exit_baco_pre_pwrgood_tbl))) {
+			if (!baco_program_registers(hwmgr, si_exit_baco_pwrgood_tbl,
+						    ARRAY_SIZE(si_exit_baco_pwrgood_tbl))) {
+				/* Windows PhwSIslands_LeakageVoltageWorkAround retry */
+				si_baco_leakage_voltage_workaround(hwmgr);
+				if (!baco_program_registers(hwmgr, si_exit_baco_pwrgood_tbl,
+							    ARRAY_SIZE(si_exit_baco_pwrgood_tbl)))
+					return -EINVAL;
+			}
+			if (baco_program_registers(hwmgr, si_exit_baco_post_pwrgood_tbl,
+						   ARRAY_SIZE(si_exit_baco_post_pwrgood_tbl))) {
+				if (baco_program_registers(hwmgr, si_clean_baco_tbl,
+							   ARRAY_SIZE(si_clean_baco_tbl)))
+					return 0;
+			}
 		}
 	}
 
