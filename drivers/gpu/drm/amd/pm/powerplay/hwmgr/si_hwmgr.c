@@ -5168,16 +5168,17 @@ static uint32_t si_get_current_sclk(struct pp_hwmgr *hwmgr)
  * the single writer, readers use lockless READ_ONCE/WRITE_ONCE.
  */
 #define SI_BUSY_POLL_MS		1
-#define SI_BUSY_EWMA_SHIFT	6
+#define SI_BUSY_EWMA_SHIFT	8
 #define SI_BUSY_EWMA_SCALE	256
 #define SI_BUSY_EWMA_TARGET	(SI_BUSY_EWMA_SCALE * 100)
 
 /* SRBM_STATUS (0x0394) non-display memory controller busy bits (oss_1_0_sh_mask.h):
- * MCB_NON_DISPLAY_BUSY (bit 10) | MCC_BUSY (bit 11) | MCD_BUSY (bit 12).
- * Excludes MCB_BUSY (bit 9) so display scanout fetches do not report load.
+ * VMC_BUSY (bit 8 = 0x0100) tracks active Virtual Memory Controller requests from
+ * the shader/DMA engines. Excludes MCB_BUSY (bit 9) display scanout fetches
+ * and MCC_BUSY (bit 11) internal arbitration pulses that stay high on idle Oland.
  */
 #define SI_SRBM_STATUS_REG		0x0394
-#define SI_SRBM_STATUS_MC_BUSY_MASK	0x00001c00u
+#define SI_SRBM_STATUS_MC_BUSY_MASK	0x00000100u
 
 static inline uint32_t si_ewma_step(uint32_t ewma, uint32_t sample)
 {
@@ -5200,18 +5201,29 @@ static enum hrtimer_restart si_busy_tick(struct hrtimer *t)
 	uint32_t sample, mem_sample;
 	uint32_t ewma, mem_ewma;
 
-	/* Suspend/shutdown/reboot/runpm/reset may power down or reset the ASIC
+	/* Suspend/shutdown/reboot/reset may power down or reset the ASIC
 	 * without running the DPM disable hook, so a tick that kept rearming
 	 * would MMIO a powered-down or resetting GPU in hardirq context.
 	 */
 	if (!READ_ONCE(data->busy_running) ||
-	    READ_ONCE(adev->in_suspend) ||
-	    READ_ONCE(adev->in_runpm) ||
 	    READ_ONCE(adev->shutdown) ||
 	    amdgpu_in_reset(adev)) {
 		WRITE_ONCE(data->busy_running, false);
 		return HRTIMER_NORESTART;
 	}
+
+	/* During runtime suspend or while runtime resume is in progress,
+	 * adev->in_runpm or adev->in_suspend is set. Do not MMIO registers,
+	 * but do not kill busy_running either: during runtime resume,
+	 * si_busy_start() is called before in_runpm is cleared at the end
+	 * of amdgpu_pmops_runtime_resume. Defer the tick so it resumes once
+	 * the GPU is awake.
+	 */
+	if (READ_ONCE(adev->in_suspend) || READ_ONCE(adev->in_runpm)) {
+		hrtimer_forward_now(t, ms_to_ktime(5));
+		return HRTIMER_RESTART;
+	}
+
 	sample = (si_rreg(data->hwmgr, SI_GRBM_STATUS_REG) &
 		  SI_GRBM_STATUS_GUI_ACTIVE) ? SI_BUSY_EWMA_TARGET : 0;
 	ewma = si_ewma_step(READ_ONCE(data->busy_ewma), sample);
@@ -5262,11 +5274,26 @@ static void si_busy_stop(struct pp_hwmgr *hwmgr)
 static uint32_t si_ewma_gpu_busy(struct pp_hwmgr *hwmgr, bool *ok)
 {
 	struct si_hwmgr *data = hwmgr->backend;
+	struct amdgpu_device *adev = hwmgr->adev;
 	uint32_t pct;
 
 	*ok = false;
-	if (!data->busy_running)
+	if (!data)
 		return 0;
+
+	if (READ_ONCE(adev->in_suspend) || READ_ONCE(adev->in_runpm)) {
+		*ok = true;
+		return 0;
+	}
+
+	if (!READ_ONCE(data->busy_running)) {
+		if (smum_is_dpm_running(hwmgr) &&
+		    !READ_ONCE(adev->shutdown) &&
+		    !amdgpu_in_reset(adev))
+			si_busy_start(hwmgr);
+		return 0;
+	}
+
 	pct = (READ_ONCE(data->busy_ewma) + 128) >> 8;
 	if (pct > 100)
 		pct = 100;
@@ -5277,11 +5304,26 @@ static uint32_t si_ewma_gpu_busy(struct pp_hwmgr *hwmgr, bool *ok)
 static uint32_t si_ewma_mem_busy(struct pp_hwmgr *hwmgr, bool *ok)
 {
 	struct si_hwmgr *data = hwmgr->backend;
+	struct amdgpu_device *adev = hwmgr->adev;
 	uint32_t pct;
 
 	*ok = false;
-	if (!data || !READ_ONCE(data->busy_running))
+	if (!data)
 		return 0;
+
+	if (READ_ONCE(adev->in_suspend) || READ_ONCE(adev->in_runpm)) {
+		*ok = true;
+		return 0;
+	}
+
+	if (!READ_ONCE(data->busy_running)) {
+		if (smum_is_dpm_running(hwmgr) &&
+		    !READ_ONCE(adev->shutdown) &&
+		    !amdgpu_in_reset(adev))
+			si_busy_start(hwmgr);
+		return 0;
+	}
+
 	pct = (READ_ONCE(data->mem_busy_ewma) + 128) >> 8;
 	if (pct > 100)
 		pct = 100;
@@ -5300,30 +5342,39 @@ static uint32_t si_ewma_mem_busy(struct pp_hwmgr *hwmgr, bool *ok)
  */
 static uint32_t si_get_gpu_busy(struct pp_hwmgr *hwmgr)
 {
+	struct amdgpu_device *adev = hwmgr->adev;
 	bool ok;
-	uint32_t busy = si_ewma_gpu_busy(hwmgr, &ok);
+	uint32_t busy;
 
+	if (READ_ONCE(adev->in_suspend) || READ_ONCE(adev->in_runpm))
+		return 0;
+
+	busy = si_ewma_gpu_busy(hwmgr, &ok);
 	if (ok)
 		return busy;
 	return si_measure_gpu_busy(hwmgr);
 }
 
-/* GFX busy % from GRBM GUI_ACTIVE duty: 32 point samples ~250us apart
- * (same ~8ms window, 3.125% steps). Same signal the background EWMA
- * tracks; last resort for when neither it nor the SMC firmware
- * ActivityCounter/ClockCounter pair is available (see si_get_gpu_busy).
- * udelay keeps it safe under the PM mutex, only on load/power reads.
+/* GFX busy % from GRBM GUI_ACTIVE duty: 16 point samples ~50us apart
+ * (~800us window). Same signal the background EWMA tracks; last resort
+ * for when neither it nor the SMC firmware ActivityCounter/ClockCounter
+ * pair is available (see si_get_gpu_busy). udelay keeps it safe under
+ * the PM mutex, only on load/power reads.
  */
-#define SI_BUSY_NR_SAMPLES	32
+#define SI_BUSY_NR_SAMPLES	16
 static uint32_t si_measure_gpu_busy(struct pp_hwmgr *hwmgr)
 {
+	struct amdgpu_device *adev = hwmgr->adev;
 	int i, busy = 0;
+
+	if (READ_ONCE(adev->in_suspend) || READ_ONCE(adev->in_runpm))
+		return 0;
 
 	for (i = 0; i < SI_BUSY_NR_SAMPLES; i++) {
 		if (si_rreg(hwmgr, SI_GRBM_STATUS_REG) & SI_GRBM_STATUS_GUI_ACTIVE)
 			busy++;
 		if (i < SI_BUSY_NR_SAMPLES - 1)
-			udelay(250);
+			udelay(50);
 	}
 	return (uint32_t)(busy * 100 / SI_BUSY_NR_SAMPLES);
 }
