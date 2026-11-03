@@ -3750,12 +3750,25 @@ static int si_sram_scan_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(si_sram_scan);
 
-/* GRBM_STATUS offset (gfx_6_0_d.h mmGRBM_STATUS) and its GUI_ACTIVE bit
- * (gfx_6_0_sh_mask.h GRBM_STATUS__GUI_ACTIVE_MASK), kept local so this
- * file does not pull in a second big register header.
+/* GRBM_STATUS offset (gfx_6_0_d.h mmGRBM_STATUS) and GFX engine busy mask
+ * (gfx_6_0_sh_mask.h), kept local so this file does not pull in a second
+ * big register header.
+ * Real 3D/compute engine busy mask tracks active rendering and shader execution:
+ *   CB_BUSY  (bit 30 = 0x40000000u) Color Block / ROPs
+ *   DB_BUSY  (bit 26 = 0x04000000u) Depth / Stencil Block
+ *   SC_BUSY  (bit 24 = 0x01000000u) Scan Converter / Rasterizer
+ *   SPI_BUSY (bit 22 = 0x00400000u) Shader Pipe Interpolator (CU wave dispatch)
+ *   SX_BUSY  (bit 20 = 0x00100000u) Shader Export
+ *   TA_BUSY  (bit 14 = 0x00004000u) Texture Addresser (CU samplers)
+ * Excludes front-end command & geometry state blocks (IA, VGT, PA, WD)
+ * which toggle on periodic fence checks, ring synchronizations, and context
+ * switches once a 3D context has been bound, as well as GUI_ACTIVE (bit 31),
+ * CP_BUSY (bit 29), CP_COHERENCY_BUSY (bit 28), BCI_BUSY (bit 23), and FIFO
+ * pending bits.
  */
 #define SI_GRBM_STATUS_REG		0x2004
 #define SI_GRBM_STATUS_GUI_ACTIVE	0x80000000
+#define SI_GRBM_STATUS_GFX_BUSY_MASK	0x45504000u
 
 /* ---- debugfs: CG power-block register sweep ----
  *
@@ -5154,16 +5167,16 @@ static uint32_t si_get_current_sclk(struct pp_hwmgr *hwmgr)
 	return (uint32_t)tmp;
 }
 
-/* Background GUI_ACTIVE sampler.
+/* Background GFX & memory load sampler.
  *
  * No usable hardware load counter exists on this Oland (GRBM perf
  * counters read back programmed SELECTs but never tick in any
  * GRBM_GFX_INDEX mode, and the SMC keeps no ActivityCounter pair in
- * SRAM), so the GUI_ACTIVE bit — the same signal the SMC's own aT DPM
- * thresholds switch on — is sampled by a 1ms hrtimer into an EWMA
- * (~64ms time constant, 8.8 fixed point). Sensor reads  then return
- * instantly instead of stalling ~8ms in a sampling loop, concurrent
- * readers agree, and rapid polling stays smooth instead of aliasing.
+ * SRAM), so the real 3D/compute pipeline busy mask (SI_GRBM_STATUS_GFX_BUSY_MASK)
+ * and VMC busy mask (SI_SRBM_STATUS_MC_BUSY_MASK) are sampled by a 1ms
+ * hrtimer into an EWMA (~256ms time constant, 8.8 fixed point). Sensor
+ * reads then return instantly instead of stalling in a sampling loop,
+ * concurrent readers agree, and rapid polling stays smooth instead of aliasing.
  * Started/stopped with DPM (si_enable/disable_dpm_tasks); the timer is
  * the single writer, readers use lockless READ_ONCE/WRITE_ONCE.
  */
@@ -5200,6 +5213,7 @@ static enum hrtimer_restart si_busy_tick(struct hrtimer *t)
 	struct amdgpu_device *adev = data->hwmgr->adev;
 	uint32_t sample, mem_sample;
 	uint32_t ewma, mem_ewma;
+	uint32_t grbm, srbm;
 
 	/* Suspend/shutdown/reboot/reset may power down or reset the ASIC
 	 * without running the DPM disable hook, so a tick that kept rearming
@@ -5224,13 +5238,25 @@ static enum hrtimer_restart si_busy_tick(struct hrtimer *t)
 		return HRTIMER_RESTART;
 	}
 
-	sample = (si_rreg(data->hwmgr, SI_GRBM_STATUS_REG) &
-		  SI_GRBM_STATUS_GUI_ACTIVE) ? SI_BUSY_EWMA_TARGET : 0;
+	/* When GFX is clock-gated (CGCG / deep sleep) or asleep, PCIe MMIO reads
+	 * return 0xffffffff (~0U). Treat clock-gated state or GUI_ACTIVE==0 as idle;
+	 * only sample busy when GUI_ACTIVE is high AND a real shader/raster/ROP block
+	 * in SI_GRBM_STATUS_GFX_BUSY_MASK is active.
+	 */
+	grbm = si_rreg(data->hwmgr, SI_GRBM_STATUS_REG);
+	if (grbm != 0xffffffff &&
+	    (grbm & SI_GRBM_STATUS_GUI_ACTIVE) &&
+	    (grbm & SI_GRBM_STATUS_GFX_BUSY_MASK))
+		sample = SI_BUSY_EWMA_TARGET;
+	else
+		sample = 0;
 	ewma = si_ewma_step(READ_ONCE(data->busy_ewma), sample);
 	WRITE_ONCE(data->busy_ewma, ewma);
 
-	mem_sample = (si_rreg(data->hwmgr, SI_SRBM_STATUS_REG) &
-		      SI_SRBM_STATUS_MC_BUSY_MASK) ? SI_BUSY_EWMA_TARGET : 0;
+	srbm = si_rreg(data->hwmgr, SI_SRBM_STATUS_REG);
+	mem_sample = (srbm != 0xffffffff &&
+		      (srbm & SI_SRBM_STATUS_MC_BUSY_MASK)) ?
+		     SI_BUSY_EWMA_TARGET : 0;
 	mem_ewma = si_ewma_step(READ_ONCE(data->mem_busy_ewma), mem_sample);
 	WRITE_ONCE(data->mem_busy_ewma, mem_ewma);
 
@@ -5289,8 +5315,10 @@ static uint32_t si_ewma_gpu_busy(struct pp_hwmgr *hwmgr, bool *ok)
 	if (!READ_ONCE(data->busy_running)) {
 		if (smum_is_dpm_running(hwmgr) &&
 		    !READ_ONCE(adev->shutdown) &&
-		    !amdgpu_in_reset(adev))
+		    !amdgpu_in_reset(adev)) {
 			si_busy_start(hwmgr);
+			*ok = true;
+		}
 		return 0;
 	}
 
@@ -5319,8 +5347,10 @@ static uint32_t si_ewma_mem_busy(struct pp_hwmgr *hwmgr, bool *ok)
 	if (!READ_ONCE(data->busy_running)) {
 		if (smum_is_dpm_running(hwmgr) &&
 		    !READ_ONCE(adev->shutdown) &&
-		    !amdgpu_in_reset(adev))
+		    !amdgpu_in_reset(adev)) {
 			si_busy_start(hwmgr);
+			*ok = true;
+		}
 		return 0;
 	}
 
@@ -5331,8 +5361,8 @@ static uint32_t si_ewma_mem_busy(struct pp_hwmgr *hwmgr, bool *ok)
 	return pct;
 }
 
-/* GPU load %: 1 kHz background GRBM GUI_ACTIVE EWMA first, SMC firmware
- * counters second, and direct GRBM GUI_ACTIVE duty sampling as last resort
+/* GPU load %: 1 kHz background GRBM GFX engine EWMA first, SMC firmware
+ * counters second, and direct GRBM GFX engine duty sampling as last resort
  * (e.g. before DPM is enabled). MMIO 0x1e5/0x1ff (si_cg_activity_busy) is
  * deliberately not used here: 0x1e5[15:0] reflects the per-level CG FIR /
  * SCLK scale (reading ~1% at level 0, ~92% at level 2, and ~99% at level 3
@@ -5355,7 +5385,7 @@ static uint32_t si_get_gpu_busy(struct pp_hwmgr *hwmgr)
 	return si_measure_gpu_busy(hwmgr);
 }
 
-/* GFX busy % from GRBM GUI_ACTIVE duty: 16 point samples ~50us apart
+/* GFX busy % from GRBM GFX engine duty: 16 point samples ~50us apart
  * (~800us window). Same signal the background EWMA tracks; last resort
  * for when neither it nor the SMC firmware ActivityCounter/ClockCounter
  * pair is available (see si_get_gpu_busy). udelay keeps it safe under
@@ -5371,7 +5401,11 @@ static uint32_t si_measure_gpu_busy(struct pp_hwmgr *hwmgr)
 		return 0;
 
 	for (i = 0; i < SI_BUSY_NR_SAMPLES; i++) {
-		if (si_rreg(hwmgr, SI_GRBM_STATUS_REG) & SI_GRBM_STATUS_GUI_ACTIVE)
+		uint32_t grbm = si_rreg(hwmgr, SI_GRBM_STATUS_REG);
+
+		if (grbm != 0xffffffff &&
+		    (grbm & SI_GRBM_STATUS_GUI_ACTIVE) &&
+		    (grbm & SI_GRBM_STATUS_GFX_BUSY_MASK))
 			busy++;
 		if (i < SI_BUSY_NR_SAMPLES - 1)
 			udelay(50);
