@@ -76,8 +76,8 @@ void si_smc_lock_fini(struct pp_hwmgr *hwmgr);
 #define SI_CGULVPARAMETER_DFLT		0x00040200
 #define SI_CGULVCONTROL_DFLT		0x1f007550
 #define SI_VRC_DFLT			0x00C000B3
-#define SI_ASI_DFLT			1000		/* RV770_ASI_DFLT */
-#define SI_HASI_DFLT			400000		/* CYPRESS_HASI_DFLT */
+#define SI_ASI_DFLT			10000		/* SI_ASI_DFLT (10 ms) */
+#define SI_HASI_DFLT			400000		/* CYPRESS_HASI_DFLT (400 ms) */
 #define SI_DEFAULT_VCLK_FREQ		53300		/* 10 kHz */
 #define SI_DEFAULT_DCLK_FREQ		40000		/* 10 kHz */
 #define SI_VOLTAGERESPONSETIME_DFLT	1000

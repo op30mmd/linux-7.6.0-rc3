@@ -5182,8 +5182,8 @@ static uint32_t si_get_current_sclk(struct pp_hwmgr *hwmgr)
  */
 #define SI_BUSY_POLL_MS		1
 #define SI_BUSY_EWMA_SHIFT	8
-#define SI_BUSY_EWMA_SCALE	256
-#define SI_BUSY_EWMA_TARGET	(SI_BUSY_EWMA_SCALE * 100)
+#define SI_BUSY_EWMA_SCALE	65536U
+#define SI_BUSY_EWMA_TARGET	(SI_BUSY_EWMA_SCALE * 100U)
 
 /* SRBM_STATUS (0x0394) non-display memory controller busy bits (oss_1_0_sh_mask.h):
  * VMC_BUSY (bit 8 = 0x0100) tracks active Virtual Memory Controller requests from
@@ -5205,6 +5205,43 @@ static inline uint32_t si_ewma_step(uint32_t ewma, uint32_t sample)
 	}
 	diff = (ewma - sample) >> SI_BUSY_EWMA_SHIFT;
 	return ewma - (diff ? diff : 1);
+}
+
+/* Scale an active GRBM tick by the current DPM level's throughput relative
+ * to the top level. Only called when GRBM_STATUS is actively rendering;
+ * idle ticks always pass sample = 0 regardless of clock speed.
+ */
+static uint32_t si_busy_level_target(struct pp_hwmgr *hwmgr)
+{
+	const struct si_power_state *ps;
+	uint32_t pl_index, top;
+	uint64_t cur_sclk, top_sclk, cur_mclk, top_mclk, num, den;
+
+	if (!hwmgr->current_ps)
+		return SI_BUSY_EWMA_TARGET;
+	ps = cast_const_phw_si_power_state(&hwmgr->current_ps->hardware);
+	if (!ps || !ps->performance_level_count)
+		return SI_BUSY_EWMA_TARGET;
+
+	top = ps->performance_level_count - 1;
+	pl_index = si_get_current_profile_index(hwmgr);
+	if (pl_index >= top)
+		return SI_BUSY_EWMA_TARGET;
+
+	cur_sclk = ps->performance_levels[pl_index].sclk;
+	top_sclk = ps->performance_levels[top].sclk;
+	cur_mclk = ps->performance_levels[pl_index].mclk;
+	top_mclk = ps->performance_levels[top].mclk;
+	if (!cur_sclk || !top_sclk || !cur_mclk || !top_mclk)
+		return SI_BUSY_EWMA_TARGET;
+
+	/* Weight by harmonic/geometric SCLK & MCLK ratio so memory-bound
+	 * desktop blits at Level 0 (300 MHz SCLK / 150 MHz MCLK) report the
+	 * same ~3-4% capacity load as at the top level (1000 / 1300 MHz).
+	 */
+	num = cur_sclk * cur_mclk * SI_BUSY_EWMA_TARGET;
+	den = top_sclk * top_mclk;
+	return (uint32_t) max_t(uint64_t, SI_BUSY_EWMA_SCALE, div64_u64(num, den));
 }
 
 static enum hrtimer_restart si_busy_tick(struct hrtimer *t)
@@ -5247,7 +5284,7 @@ static enum hrtimer_restart si_busy_tick(struct hrtimer *t)
 	if (grbm != 0xffffffff &&
 	    (grbm & SI_GRBM_STATUS_GUI_ACTIVE) &&
 	    (grbm & SI_GRBM_STATUS_GFX_BUSY_MASK))
-		sample = SI_BUSY_EWMA_TARGET;
+		sample = si_busy_level_target(data->hwmgr);
 	else
 		sample = 0;
 	ewma = si_ewma_step(READ_ONCE(data->busy_ewma), sample);
@@ -5322,7 +5359,7 @@ static uint32_t si_ewma_gpu_busy(struct pp_hwmgr *hwmgr, bool *ok)
 		return 0;
 	}
 
-	pct = (READ_ONCE(data->busy_ewma) + 128) >> 8;
+	pct = DIV_ROUND_CLOSEST(READ_ONCE(data->busy_ewma), SI_BUSY_EWMA_SCALE);
 	if (pct > 100)
 		pct = 100;
 	*ok = true;
@@ -5354,21 +5391,16 @@ static uint32_t si_ewma_mem_busy(struct pp_hwmgr *hwmgr, bool *ok)
 		return 0;
 	}
 
-	pct = (READ_ONCE(data->mem_busy_ewma) + 128) >> 8;
+	pct = DIV_ROUND_CLOSEST(READ_ONCE(data->mem_busy_ewma), SI_BUSY_EWMA_SCALE);
 	if (pct > 100)
 		pct = 100;
 	*ok = true;
 	return pct;
 }
 
-/* GPU load %: 1 kHz background GRBM GFX engine EWMA first, SMC firmware
- * counters second, and direct GRBM GFX engine duty sampling as last resort
- * (e.g. before DPM is enabled). MMIO 0x1e5/0x1ff (si_cg_activity_busy) is
- * deliberately not used here: 0x1e5[15:0] reflects the per-level CG FIR /
- * SCLK scale (reading ~1% at level 0, ~92% at level 2, and ~99% at level 3
- * over a 15 * 400 ms = 6 s top-level PBSP window even when the GPU is idle
- * at a forced or held high level), which shadows the real GRBM sampler and
- * produces synthetic-looking step readouts.
+/* GPU load %: 1 kHz background GRBM GFX engine EWMA first,
+ * and direct GRBM GFX engine duty sampling as last resort
+ * (e.g. before DPM is enabled).
  */
 static uint32_t si_get_gpu_busy(struct pp_hwmgr *hwmgr)
 {
