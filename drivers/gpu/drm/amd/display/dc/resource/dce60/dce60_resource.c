@@ -1477,6 +1477,16 @@ static bool dce64_construct(
 			&res_create_funcs))
 		goto res_create_fail;
 
+	/*
+	 * OEM DP-only Oland boards (e.g. HP 103C:3375) may strap HDMI_DISABLE
+	 * or clear the HDMI audio strap even though Azalia audio endpoints are
+	 * present and passive DP++ TMDS dongles need HDMI audio enabled.
+	 */
+	if (pool->base.audio_count > 0) {
+		pool->base.audio_support.hdmi_audio_on_dongle = true;
+		pool->base.audio_support.hdmi_audio_native = true;
+	}
+
 	/* Create hardware sequencer */
 	dce60_hw_sequencer_construct(dc);
 
