@@ -568,6 +568,8 @@ struct si_hwmgr {
 
 	/* Set while si_recover_wedged_smc() re-uploads a wedged SMC */
 	bool recovery_reupload;
+	/* True while DPM/SMC has been enabled and not yet stopped */
+	bool dpm_active;
 	struct dentry *smc_debugfs_dir;
 
 	/* copy of hwmgr->ps taken before the first adjust, the source every

@@ -1562,8 +1562,10 @@ static void pp_pm_compute_clocks(void *handle)
 {
 	struct pp_hwmgr *hwmgr = handle;
 	struct amdgpu_device *adev = hwmgr->adev;
+	struct amdgpu_ip_block *smc_block =
+		amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SMC);
 
-	if (adev->in_runpm || adev->in_suspend)
+	if (smc_block && !smc_block->status.hw)
 		return;
 
 	if (!adev->dc_enabled) {

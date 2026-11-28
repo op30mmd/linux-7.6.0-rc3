@@ -69,6 +69,7 @@
 #	define UPLL_FB_DIV_MASK				0x01FFFFFF
 #define	CG_UPLL_FUNC_CNTL_4                             0x191
 #	define UPLL_SPARE_ISPARE9			0x00020000
+#	define UPLL_BG_PDN_MASK				0x00400000
 #define	CG_UPLL_FUNC_CNTL_5				0x192
 #	define RESET_ANTI_MUX_MASK			0x00000200
 #define	CG_UPLL_SPREAD_SPECTRUM				0x194
@@ -783,6 +784,7 @@
 #define    VCEPLL_FB_DIV_MASK                           0x01FFFFFF
 
 #define CG_VCEPLL_FUNC_CNTL_4                           0xc0030603
+#define    VCEPLL_BG_PDN_MASK                           0x00400000
 
 #define CG_VCEPLL_FUNC_CNTL_5                           0xc0030604
 #define CG_VCEPLL_SPREAD_SPECTRUM                       0xc0030606

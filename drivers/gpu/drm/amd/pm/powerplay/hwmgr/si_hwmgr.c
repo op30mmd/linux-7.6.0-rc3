@@ -2530,6 +2530,7 @@ static bool si_recover_wedged_smc(struct pp_hwmgr *hwmgr)
 		return false;
 
 	pr_warn_ratelimited("si: SMC mailbox wedged, re-uploading firmware and tables\n");
+	data->dpm_active = false;
 	si_smc_dpm_stop(hwmgr);
 	data->recovery_reupload = true;
 	ret = si_enable_dpm_tasks_locked(hwmgr);
@@ -2898,10 +2899,10 @@ static int si_disable_ulv(struct pp_hwmgr *hwmgr)
 
 static int si_notify_smc_display_change(struct pp_hwmgr *hwmgr, bool has_display)
 {
-	struct amdgpu_device *adev = hwmgr->adev;
+	struct si_hwmgr *data = hwmgr->backend;
 	PPSMC_Msg msg = has_display ? PPSMC_MSG_HasDisplay : PPSMC_MSG_NoDisplay;
 
-	if (adev->in_runpm || adev->in_suspend || !si_smc_is_running(hwmgr))
+	if (!data || !data->dpm_active || !si_smc_is_running(hwmgr))
 		return 0;
 
 	return si_send_msg(hwmgr, msg) ? -EINVAL : 0;
@@ -4273,8 +4274,10 @@ static int si_enable_dpm_tasks_locked(struct pp_hwmgr *hwmgr)
 	si_smc_program_response_times(hwmgr);
 	si_program_ds_registers(hwmgr);
 	si_smc_dpm_start(hwmgr);
+	data->dpm_active = true;
 	ret = si_notify_smc_display_change(hwmgr, false);
 	if (ret) {
+		data->dpm_active = false;
 		pr_err("si_notify_smc_display_change failed\n");
 		return ret;
 	}
@@ -4317,6 +4320,7 @@ static int si_disable_dpm_tasks_locked(struct pp_hwmgr *hwmgr)
 	struct si_hwmgr *data = hwmgr->backend;
 	const struct si_power_state *boot_state;
 
+	data->dpm_active = false;
 	si_busy_stop(hwmgr);
 
 	if (!hwmgr->boot_ps)
@@ -4536,7 +4540,8 @@ static int si_set_power_state_tasks_locked(struct pp_hwmgr *hwmgr,
 		cast_const_phw_si_power_state(states->pcurrent_state);
 	int ret;
 
-	if (!adev->pm.dpm_enabled || adev->in_runpm || adev->in_suspend || !si_smc_is_running(hwmgr))
+	if (!adev->pm.dpm_enabled || !data || !data->dpm_active ||
+	    !si_smc_is_running(hwmgr))
 		return 0;
 
 	if (!new_state || !old_state)
@@ -5217,7 +5222,7 @@ static void si_thermal_work_handler(struct work_struct *work)
 	/* The SMC is powered down while the GPU is suspended, there is
 	 * nothing to switch then.
 	 */
-	if (!si_smc_is_running(hwmgr)) {
+	if (!data->dpm_active || !si_smc_is_running(hwmgr)) {
 		mutex_unlock(&adev->pm.mutex);
 		return;
 	}
@@ -6495,8 +6500,12 @@ static int si_set_power_limit(struct pp_hwmgr *hwmgr, uint32_t n)
  */
 static void si_notify_ac_dc(struct pp_hwmgr *hwmgr)
 {
+	struct si_hwmgr *data = hwmgr->backend;
 	struct amdgpu_device *adev = hwmgr->adev;
 	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
+
+	if (!data || !data->dpm_active)
+		return;
 
 	if (adev->pm.ac_power &&
 	    phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
