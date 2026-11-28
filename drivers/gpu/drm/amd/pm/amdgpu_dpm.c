@@ -566,12 +566,19 @@ int amdgpu_dpm_set_apu_thermal_limit(struct amdgpu_device *adev, uint32_t limit)
 void amdgpu_dpm_compute_clocks(struct amdgpu_device *adev)
 {
 	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
+	struct amdgpu_ip_block *smc_block;
 	int i;
 
 	if (!adev->pm.dpm_enabled)
 		return;
 
-	if (adev->in_runpm || adev->in_suspend)
+	/* Skip only while the SMC IP block is suspended/powered off (e.g. in
+	 * BACO or S3), not simply because in_runpm/in_suspend is set: resume
+	 * re-enables the SMC in phase2 before UVD hw_init and pp_late_init
+	 * call compute_clocks while those flags are still true.
+	 */
+	smc_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SMC);
+	if (smc_block && !smc_block->status.hw)
 		return;
 
 	if (!pp_funcs->pm_compute_clocks)

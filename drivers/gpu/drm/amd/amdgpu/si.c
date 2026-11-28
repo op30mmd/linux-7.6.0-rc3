@@ -1828,6 +1828,9 @@ static int si_set_uvd_clocks(struct amdgpu_device *adev, u32 vclk, u32 dclk)
 	/* Set VCO_MODE to 1 */
 	WREG32_P(CG_UPLL_FUNC_CNTL, UPLL_VCO_MODE_MASK, ~UPLL_VCO_MODE_MASK);
 
+	/* Power up the UPLL bandgap before clearing sleep/reset (BACO powers it down) */
+	WREG32_P(CG_UPLL_FUNC_CNTL_4, 0, ~UPLL_BG_PDN_MASK);
+
 	/* Disable sleep mode */
 	WREG32_P(CG_UPLL_FUNC_CNTL, 0, ~UPLL_SLEEP_MASK);
 
@@ -1962,6 +1965,9 @@ static int si_set_vce_clocks(struct amdgpu_device *adev, u32 evclk, u32 ecclk)
 	/* Set VCO_MODE to 1 */
 	WREG32_SMC_P(CG_VCEPLL_FUNC_CNTL, VCEPLL_VCO_MODE_MASK,
 		     ~VCEPLL_VCO_MODE_MASK);
+
+	/* Power up the VCEPLL bandgap before clearing sleep/reset (BACO powers it down) */
+	WREG32_SMC_P(CG_VCEPLL_FUNC_CNTL_4, 0, ~VCEPLL_BG_PDN_MASK);
 
 	/* Toggle VCEPLL_SLEEP to 1 then back to 0 */
 	WREG32_SMC_P(CG_VCEPLL_FUNC_CNTL, VCEPLL_SLEEP_MASK,
