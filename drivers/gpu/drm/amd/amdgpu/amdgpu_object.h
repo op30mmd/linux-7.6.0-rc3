@@ -37,7 +37,7 @@
 #endif
 
 #define AMDGPU_BO_INVALID_OFFSET	LONG_MAX
-#define AMDGPU_BO_MAX_PLACEMENTS	3
+#define AMDGPU_BO_MAX_PLACEMENTS	4
 
 /* BO flag to indicate a KFD userptr BO */
 #define AMDGPU_AMDKFD_CREATE_USERPTR_BO	(1ULL << 63)

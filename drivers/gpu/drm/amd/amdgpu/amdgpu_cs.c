@@ -771,21 +771,21 @@ static void amdgpu_cs_get_threshold_for_moves(struct amdgpu_device *adev,
 	 */
 	*max_bytes = us_to_bytes(adev, adev->mm_stats.accum_us);
 
-	/* Do the same for visible VRAM if half of it is free */
+	/* Do the same for visible VRAM, keeping debt recovery active even when full */
 	if (!amdgpu_gmc_vram_full_visible(&adev->gmc)) {
 		u64 total_vis_vram = adev->gmc.visible_vram_size;
 		u64 used_vis_vram =
 		  amdgpu_vram_mgr_vis_usage(&adev->mman.vram_mgr);
 
+		adev->mm_stats.accum_us_vis = min(adev->mm_stats.accum_us_vis +
+						  increment_us, us_upper_bound);
+
 		if (used_vis_vram < total_vis_vram) {
 			u64 free_vis_vram = total_vis_vram - used_vis_vram;
 
-			adev->mm_stats.accum_us_vis = min(adev->mm_stats.accum_us_vis +
-							  increment_us, us_upper_bound);
-
-			if (free_vis_vram >= total_vis_vram / 2)
+			if (free_vis_vram >= total_vis_vram / 4)
 				adev->mm_stats.accum_us_vis =
-					max(bytes_to_us(adev, free_vis_vram / 2),
+					max(bytes_to_us(adev, free_vis_vram / 4),
 					    adev->mm_stats.accum_us_vis);
 		}
 

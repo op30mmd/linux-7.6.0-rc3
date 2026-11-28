@@ -288,9 +288,6 @@ u64 amdgpu_vram_mgr_bo_visible_size(struct amdgpu_bo *bo)
 	if (amdgpu_gmc_vram_full_visible(&adev->gmc))
 		return amdgpu_bo_size(bo);
 
-	if (res->start >= adev->gmc.visible_vram_size >> PAGE_SHIFT)
-		return 0;
-
 	list_for_each_entry(block, &vres->blocks, link)
 		usage += amdgpu_vram_mgr_vis_size(adev, block);
 
@@ -464,9 +461,9 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
 
 	fpfn = (u64)place->fpfn << PAGE_SHIFT;
 
-	max_bytes = adev->gmc.mc_vram_size;
+	max_bytes = min_t(u64, adev->gmc.mc_vram_size, man->size);
 	if (tbo->type != ttm_bo_type_kernel)
-		max_bytes -= AMDGPU_VM_RESERVED_VRAM;
+		max_bytes -= min_t(u64, max_bytes, AMDGPU_VM_RESERVED_VRAM);
 
 	if (bo->flags & AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS) {
 		pages_per_block = ~0ul;
@@ -546,13 +543,31 @@ static int amdgpu_vram_mgr_new(struct ttm_resource_manager *man,
 					   &vres->blocks,
 					   vres->flags);
 
-		if (unlikely(r == -ENOSPC) && pages_per_block == ~0ul &&
+		if (unlikely(r == -ENOSPC) &&
 		    !(place->flags & TTM_PL_FLAG_CONTIGUOUS)) {
-			vres->flags &= ~GPU_BUDDY_CONTIGUOUS_ALLOCATION;
-			pages_per_block = max_t(u32, 2UL << (20UL - PAGE_SHIFT),
-						tbo->page_alignment);
+			u32 fallback_64k = max_t(u32, (64UL << 10) >> PAGE_SHIFT,
+						 tbo->page_alignment);
 
-			continue;
+			if (pages_per_block == ~0ul) {
+				vres->flags &= ~GPU_BUDDY_CONTIGUOUS_ALLOCATION;
+				pages_per_block = max_t(u32, 2UL << (20UL - PAGE_SHIFT),
+							tbo->page_alignment);
+				continue;
+			}
+
+			/* Step down multi-page block granularity under
+			 * fragmentation (2 MiB -> 64 KiB -> min alignment)
+			 * before failing with -ENOSPC and forcing eviction.
+			 */
+			if (pages_per_block > fallback_64k) {
+				pages_per_block = fallback_64k;
+				continue;
+			}
+
+			if (pages_per_block > tbo->page_alignment) {
+				pages_per_block = tbo->page_alignment;
+				continue;
+			}
 		}
 
 		if (unlikely(r))
