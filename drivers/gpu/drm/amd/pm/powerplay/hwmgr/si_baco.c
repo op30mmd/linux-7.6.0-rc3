@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Oland (Sea Islands) BACO command tables.
+ * Oland (Southern Islands) BACO command tables.
  *
  * si_hwmgr.c used ci_baco.c, but the Bonaire/CI-family table set is not
  * what the Windows display driver runs for these parts: the Oland path

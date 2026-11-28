@@ -607,13 +607,13 @@ int ci_set_asic_special_caps(struct pp_hwmgr *hwmgr)
 #ifdef CONFIG_DRM_AMDGPU_SI
 static int si_set_asic_special_caps(struct pp_hwmgr *hwmgr)
 {
-	/* SI (SMC6) has no SQ/DB/TD/TCP ramping like CI; same spread-spectrum
-	 * caps as CI. UVD/VCE power-gating is handled per-state by the SMC,
+	/* SI (SMC6) has no DB/TD/TCP ramping like CI; same spread-spectrum
+	 * caps as CI. SQ ramping is supported on SI (SMC6) and managed
+	 * via si_initialize_powertune_defaults() and si_populate_sq_ramping_values().
+	 * UVD/VCE power-gating is handled per-state by the SMC,
 	 * not via PowerPlay handshake, so leave those caps as-is until the
 	 * si_dpm.c powergate port lands. Hainan has no VCE block.
 	 */
-	phm_cap_unset(hwmgr->platform_descriptor.platformCaps,
-			PHM_PlatformCaps_SQRamping);
 	phm_cap_unset(hwmgr->platform_descriptor.platformCaps,
 			PHM_PlatformCaps_DBRamping);
 	phm_cap_unset(hwmgr->platform_descriptor.platformCaps,
@@ -624,6 +624,8 @@ static int si_set_asic_special_caps(struct pp_hwmgr *hwmgr)
 			PHM_PlatformCaps_MemorySpreadSpectrumSupport);
 	phm_cap_set(hwmgr->platform_descriptor.platformCaps,
 			PHM_PlatformCaps_EngineSpreadSpectrumSupport);
+	phm_cap_set(hwmgr->platform_descriptor.platformCaps,
+			PHM_PlatformCaps_ULPS);
 	return 0;
 }
 #endif

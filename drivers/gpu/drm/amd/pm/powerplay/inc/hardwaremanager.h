@@ -247,6 +247,7 @@ enum phm_platform_caps {
 	PHM_PlatformCaps_ThermalPolicyDelay,
 	PHM_PlatformCaps_CustomFanControlSupport,
 	PHM_PlatformCaps_BAMACO,
+	PHM_PlatformCaps_MMSTT,
 	PHM_PlatformCaps_Max
 };
 

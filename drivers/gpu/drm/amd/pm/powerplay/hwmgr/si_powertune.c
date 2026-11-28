@@ -1739,11 +1739,80 @@ static void si_update_dte_from_pl2(struct pp_hwmgr *hwmgr,
 	}
 }
 
+uint16_t si_adjust_near_tdp_limit(struct amdgpu_device *adev,
+				  uint16_t near_tdp_limit)
+{
+	uint16_t dev = adev->pdev->device;
+	uint8_t rev = adev->pdev->revision;
+
+	if (near_tdp_limit == 0)
+		return 0;
+
+	switch (dev) {
+	/* Oland SKUs */
+	case 0x6600:
+	case 0x6604:
+	case 0x6605:
+		if (rev == 0x81)
+			return near_tdp_limit + 8;
+		break;
+	case 0x6610:
+		if (rev == 0x81 || rev == 0x83)
+			return near_tdp_limit + 6;
+		break;
+	/* Hainan SKUs */
+	case 0x6660:
+		if (rev == 0x81 || rev == 0x83)
+			return near_tdp_limit + 5;
+		break;
+	case 0x6663:
+	case 0x6664:
+	case 0x6665:
+	case 0x6667:
+		if (rev == 0x83)
+			return near_tdp_limit + 5;
+		break;
+	/* Pitcairn SKUs */
+	case 0x6810:
+	case 0x6811:
+		if (rev == 0x81)
+			return near_tdp_limit + 25;
+		break;
+	/* Cape Verde SKUs */
+	case 0x6820:
+	case 0x6821:
+	case 0x6823:
+	case 0x682B:
+		return near_tdp_limit + 13;
+	case 0x6825:
+	case 0x6827:
+		if (rev == 0x81)
+			return near_tdp_limit + 13;
+		break;
+	case 0x682D:
+	case 0x682F:
+		return near_tdp_limit + 11;
+	default:
+		break;
+	}
+	return near_tdp_limit;
+}
+
 int si_initialize_powertune_defaults(struct pp_hwmgr *hwmgr)
 {
 	struct amdgpu_device *adev = hwmgr->adev;
 	struct si_hwmgr *data = hwmgr->backend;
 	bool update_dte_from_pl2 = false;
+	uint32_t near_tdp = hwmgr->platform_descriptor.nearTDPLimit;
+	uint32_t adj_near_tdp = si_adjust_near_tdp_limit(adev, near_tdp);
+
+	if (adj_near_tdp != near_tdp) {
+		hwmgr->platform_descriptor.nearTDPLimit = adj_near_tdp;
+		hwmgr->platform_descriptor.nearTDPLimitAdjusted = adj_near_tdp;
+		dev_info(adev->dev,
+			 "si: adjusted nearTDPLimit from %uW to %uW for device 0x%04x rev 0x%02x\n",
+			 near_tdp, adj_near_tdp, adev->pdev->device, adev->pdev->revision);
+	}
 
 	if (hwmgr->chip_id == CHIP_TAHITI) {
 		data->cac_weights = cac_weights_tahiti;
@@ -1941,6 +2010,19 @@ int si_initialize_powertune_defaults(struct pp_hwmgr *hwmgr)
 			 data->enable_cac ? "on" : "off",
 			 data->enable_sq_ramping ? "on" : "off",
 			 data->enable_dte ? "on" : "off");
+
+	if (data->enable_sq_ramping) {
+		if (hwmgr->platform_descriptor.SQRampingThreshold == 0)
+			hwmgr->platform_descriptor.SQRampingThreshold = 25000;
+		phm_cap_set(hwmgr->platform_descriptor.platformCaps,
+			    PHM_PlatformCaps_SQRamping);
+		dev_info(adev->dev,
+			 "si: SQ ramping enabled (threshold %u kHz)\n",
+			 hwmgr->platform_descriptor.SQRampingThreshold * 10);
+	} else {
+		phm_cap_unset(hwmgr->platform_descriptor.platformCaps,
+			      PHM_PlatformCaps_SQRamping);
+	}
 
 	data->driver_calculate_cac_leakage = true;
 	data->cac_configuration_required = true;
