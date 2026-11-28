@@ -2817,7 +2817,7 @@ static s64 amdgpu_ttm_evict_for_keep_pid_cb(struct ttm_lru_walk *walk,
 		return 0;
 
 	/* Never evict pinned or deleted BOs here. */
-	if (bo->pin_count || bo->deleted)
+	if (bo->pin_count || !kref_read(&bo->base.refcount))
 		return 0;
 
 	/* Never move in-flight BOs: BOOKKEEP fences unsignaled means the GPU
@@ -2862,10 +2862,6 @@ static s64 amdgpu_ttm_evict_for_keep_pid_cb(struct ttm_lru_walk *walk,
 	return ret;
 }
 
-static const struct ttm_lru_walk_ops amdgpu_ttm_evict_keep_pid_ops = {
-	.process_bo = amdgpu_ttm_evict_for_keep_pid_cb,
-};
-
 /**
  * amdgpu_ttm_evict_vram_for_keep_pid - evict VRAM except protected PID's BOs
  * @adev: amdgpu device object
@@ -2888,7 +2884,7 @@ int amdgpu_ttm_evict_vram_for_keep_pid(struct amdgpu_device *adev)
 	struct ttm_operation_ctx ctx = { };
 	struct amdgpu_ttm_evict_for_keep_pid_walk ew = {
 		.walk = {
-			.ops = &amdgpu_ttm_evict_keep_pid_ops,
+			.process_bo = amdgpu_ttm_evict_for_keep_pid_cb,
 			.arg = {
 				.ctx = &ctx,
 				.trylock_only = true,
