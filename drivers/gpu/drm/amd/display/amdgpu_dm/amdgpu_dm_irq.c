@@ -44,7 +44,25 @@
 #include "ivsrcid/ivsrcid_vislands30.h"
 #include "ivsrcid/dcn/irqsrcs_dcn_1_0.h"
 #include "modules/inc/mod_freesync.h"
+#include <linux/pm_runtime.h>
 #include <drm/drm_vblank.h>
+
+static bool amdgpu_dm_irq_rpm_get(struct drm_device *dev)
+{
+	if (!dev->dev || !pm_runtime_enabled(dev->dev))
+		return false;
+
+	return pm_runtime_resume_and_get(dev->dev) == 0;
+}
+
+static void amdgpu_dm_irq_rpm_put(struct drm_device *dev, bool rpm_active)
+{
+	if (!rpm_active)
+		return;
+
+	pm_runtime_mark_last_busy(dev->dev);
+	pm_runtime_put_autosuspend(dev->dev);
+}
 
 /**
  * DOC: overview
@@ -534,7 +552,7 @@ void amdgpu_dm_irq_suspend(struct amdgpu_device *adev)
 
 		DM_IRQ_TABLE_UNLOCK(adev, irq_table_flags);
 
-		if (!list_empty(hnd_list_l)) {
+		if (!adev->in_runpm && !list_empty(hnd_list_l)) {
 			list_for_each_safe(entry, tmp, hnd_list_l) {
 				handler = list_entry(
 					entry,
@@ -548,7 +566,7 @@ void amdgpu_dm_irq_suspend(struct amdgpu_device *adev)
 
 	DM_IRQ_TABLE_UNLOCK(adev, irq_table_flags);
 
-	if (dev->mode_config.poll_enabled)
+	if (!adev->in_runpm && dev->mode_config.poll_enabled)
 		drm_kms_helper_poll_disable(dev);
 }
 EXPORT_IF_KUNIT(amdgpu_dm_irq_suspend);
@@ -599,7 +617,7 @@ void amdgpu_dm_irq_resume_late(struct amdgpu_device *adev)
 
 	DM_IRQ_TABLE_UNLOCK(adev, irq_table_flags);
 
-	if (dev->mode_config.poll_enabled)
+	if (!adev->in_runpm && dev->mode_config.poll_enabled)
 		drm_kms_helper_poll_enable(dev);
 }
 EXPORT_IF_KUNIT(amdgpu_dm_irq_resume_late);
@@ -1105,6 +1123,7 @@ STATIC_IFN_KUNIT void dm_handle_hpd_rx_offload_work(struct work_struct *work)
 	enum dc_connection_type new_connection_type = dc_connection_none;
 	unsigned long flags;
 	union test_response test_response;
+	bool rpm_active = false;
 
 	memset(&test_response, 0, sizeof(test_response));
 
@@ -1116,6 +1135,8 @@ STATIC_IFN_KUNIT void dm_handle_hpd_rx_offload_work(struct work_struct *work)
 		drm_err(adev_to_drm(adev), "Can't retrieve aconnector in hpd_rx_irq_offload_work");
 		goto skip;
 	}
+
+	rpm_active = amdgpu_dm_irq_rpm_get(adev_to_drm(adev));
 
 	dc_link = aconnector->dc_link;
 
@@ -1186,6 +1207,7 @@ STATIC_IFN_KUNIT void dm_handle_hpd_rx_offload_work(struct work_struct *work)
 	mutex_unlock(&adev->dm.dc_lock);
 
 skip:
+	amdgpu_dm_irq_rpm_put(adev_to_drm(adev), rpm_active);
 	kfree(offload_work);
 
 }
@@ -1344,82 +1366,40 @@ STATIC_IFN_KUNIT void handle_hpd_irq_helper(struct amdgpu_dm_connector *aconnect
 	struct dc *dc = aconnector->dc_link->ctx->dc;
 	bool ret = false;
 	bool debounce_required = false;
+	bool rpm_active = false;
 
 	if (adev->dm.disable_hpd_irq)
 		return;
+
+	rpm_active = amdgpu_dm_irq_rpm_get(dev);
 
 	/*
 	 * In case of failure or MST no need to update connector status or notify the OS
 	 * since (for MST case) MST does this in its own context.
 	 */
-	guard(mutex)(&aconnector->hpd_lock);
-
-	if (adev->dm.hdcp_workqueue) {
-		hdcp_reset_display(adev->dm.hdcp_workqueue, aconnector->dc_link->link_index);
-		dm_con_state->update_hdcp = true;
-	}
-	if (aconnector->fake_enable)
-		aconnector->fake_enable = false;
-
-	aconnector->timing_changed = false;
-
-	if (!dc_link_detect_connection_type(aconnector->dc_link, &new_connection_type))
-		drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
-
-	/*
-	 * Check for HDMI disconnect with debounce enabled.
-	 */
-	debounce_required = (aconnector->hdmi_hpd_debounce_delay_ms > 0 &&
-			      dc_is_hdmi_signal(aconnector->dc_link->connector_signal) &&
-			      new_connection_type == dc_connection_none &&
-			      aconnector->dc_link->local_sink != NULL);
-
-	if (aconnector->base.force && new_connection_type == dc_connection_none) {
-		amdgpu_dm_emulated_link_detect(aconnector->dc_link);
-
-		drm_modeset_lock_all(dev);
-		dm_restore_drm_connector_state(dev, connector);
-		drm_modeset_unlock_all(dev);
-
-		if (aconnector->base.force == DRM_FORCE_UNSPECIFIED ||
-		    reason == DETECT_REASON_HPDRX)
-			drm_kms_helper_connector_hotplug_event(connector);
-	} else if (debounce_required) {
-		/*
-		 * HDMI disconnect detected - schedule delayed work instead of
-		 * processing immediately. This allows us to coalesce spurious
-		 * HDMI signals from physical unplugs.
-		 */
-		drm_dbg_kms(dev, "HDMI HPD: Disconnect detected, scheduling debounce work (%u ms)\n",
-			    aconnector->hdmi_hpd_debounce_delay_ms);
-
-		/* Cache the current sink for later comparison */
-		if (aconnector->hdmi_prev_sink)
-			dc_sink_release(aconnector->hdmi_prev_sink);
-		aconnector->hdmi_prev_sink = aconnector->dc_link->local_sink;
-		if (aconnector->hdmi_prev_sink)
-			dc_sink_retain(aconnector->hdmi_prev_sink);
-
-		/* Schedule delayed detection. */
-		if (mod_delayed_work(system_percpu_wq,
-				 &aconnector->hdmi_hpd_debounce_work,
-				 msecs_to_jiffies(aconnector->hdmi_hpd_debounce_delay_ms)))
-			drm_dbg_kms(dev, "HDMI HPD: Re-scheduled debounce work\n");
-
-	} else {
-
-		/* If the aconnector->hdmi_hpd_debounce_work is scheduled, exit early */
-		if (delayed_work_pending(&aconnector->hdmi_hpd_debounce_work))
-			return;
-
-		scoped_guard(mutex, &adev->dm.dc_lock) {
-			dc_exit_ips_for_hw_access(dc);
-			ret = dc_link_detect(aconnector->dc_link, reason);
+	scoped_guard(mutex, &aconnector->hpd_lock) {
+		if (adev->dm.hdcp_workqueue) {
+			hdcp_reset_display(adev->dm.hdcp_workqueue, aconnector->dc_link->link_index);
+			dm_con_state->update_hdcp = true;
 		}
-		if (ret) {
-			/* w/a delay for certain panels */
-			amdgpu_dm_apply_delay_after_dpcd_poweroff(adev, aconnector->dc_sink);
-			amdgpu_dm_update_connector_after_detect(aconnector);
+		if (aconnector->fake_enable)
+			aconnector->fake_enable = false;
+
+		aconnector->timing_changed = false;
+
+		if (!dc_link_detect_connection_type(aconnector->dc_link, &new_connection_type))
+			drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
+
+		/*
+		 * Check for HDMI disconnect with debounce enabled.
+		 */
+		debounce_required = (aconnector->hdmi_hpd_debounce_delay_ms > 0 &&
+				      dc_is_hdmi_signal(aconnector->dc_link->connector_signal) &&
+				      new_connection_type == dc_connection_none &&
+				      aconnector->dc_link->local_sink != NULL);
+
+		if (aconnector->base.force && new_connection_type == dc_connection_none) {
+			amdgpu_dm_emulated_link_detect(aconnector->dc_link);
 
 			drm_modeset_lock_all(dev);
 			dm_restore_drm_connector_state(dev, connector);
@@ -1428,8 +1408,50 @@ STATIC_IFN_KUNIT void handle_hpd_irq_helper(struct amdgpu_dm_connector *aconnect
 			if (aconnector->base.force == DRM_FORCE_UNSPECIFIED ||
 			    reason == DETECT_REASON_HPDRX)
 				drm_kms_helper_connector_hotplug_event(connector);
+		} else if (debounce_required) {
+			/*
+			 * HDMI disconnect detected - schedule delayed work instead of
+			 * processing immediately. This allows us to coalesce spurious
+			 * HDMI signals from physical unplugs.
+			 */
+			drm_dbg_kms(dev, "HDMI HPD: Disconnect detected, scheduling debounce work (%u ms)\n",
+				    aconnector->hdmi_hpd_debounce_delay_ms);
+
+			/* Cache the current sink for later comparison */
+			if (aconnector->hdmi_prev_sink)
+				dc_sink_release(aconnector->hdmi_prev_sink);
+			aconnector->hdmi_prev_sink = aconnector->dc_link->local_sink;
+			if (aconnector->hdmi_prev_sink)
+				dc_sink_retain(aconnector->hdmi_prev_sink);
+
+			/* Schedule delayed detection. */
+			if (mod_delayed_work(system_percpu_wq,
+					 &aconnector->hdmi_hpd_debounce_work,
+					 msecs_to_jiffies(aconnector->hdmi_hpd_debounce_delay_ms)))
+				drm_dbg_kms(dev, "HDMI HPD: Re-scheduled debounce work\n");
+
+		} else if (!delayed_work_pending(&aconnector->hdmi_hpd_debounce_work)) {
+			scoped_guard(mutex, &adev->dm.dc_lock) {
+				dc_exit_ips_for_hw_access(dc);
+				ret = dc_link_detect(aconnector->dc_link, reason);
+			}
+			if (ret) {
+				/* w/a delay for certain panels */
+				amdgpu_dm_apply_delay_after_dpcd_poweroff(adev, aconnector->dc_sink);
+				amdgpu_dm_update_connector_after_detect(aconnector);
+
+				drm_modeset_lock_all(dev);
+				dm_restore_drm_connector_state(dev, connector);
+				drm_modeset_unlock_all(dev);
+
+				if (aconnector->base.force == DRM_FORCE_UNSPECIFIED ||
+				    reason == DETECT_REASON_HPDRX)
+					drm_kms_helper_connector_hotplug_event(connector);
+			}
 		}
 	}
+
+	amdgpu_dm_irq_rpm_put(dev, rpm_active);
 }
 EXPORT_IF_KUNIT(handle_hpd_irq_helper);
 
@@ -1483,6 +1505,8 @@ STATIC_IFN_KUNIT void handle_hpd_rx_irq(void *param)
 
 	if (adev->dm.disable_hpd_irq)
 		return;
+
+	bool rpm_active = amdgpu_dm_irq_rpm_get(dev);
 
 	/*
 	 * TODO:Temporary add mutex to protect hpd interrupt not have a gpio
@@ -1594,6 +1618,8 @@ out:
 		drm_dp_cec_irq(&aconnector->dm_dp_aux.aux);
 
 	mutex_unlock(&aconnector->hpd_lock);
+
+	amdgpu_dm_irq_rpm_put(dev, rpm_active);
 }
 EXPORT_IF_KUNIT(handle_hpd_rx_irq);
 
