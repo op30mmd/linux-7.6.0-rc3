@@ -143,11 +143,20 @@ static void amdgpu_evict_flags(struct ttm_buffer_object *bo,
 			/* Try evicting to the CPU inaccessible part of VRAM
 			 * first, but only set GTT as busy placement, so this
 			 * BO will be evicted to GTT rather than causing other
-			 * BOs to be evicted from VRAM
+			 * BOs to be evicted from VRAM. Strip the visible-BAR
+			 * fallback placement so eviction cannot target BAR.
 			 */
 			amdgpu_bo_placement_from_domain(abo, AMDGPU_GEM_DOMAIN_VRAM |
 							AMDGPU_GEM_DOMAIN_GTT |
 							AMDGPU_GEM_DOMAIN_CPU);
+			if (abo->placement.num_placement > 1 &&
+			    abo->placements[1].mem_type == TTM_PL_VRAM) {
+				memmove(&abo->placements[1],
+					&abo->placements[2],
+					(abo->placement.num_placement - 2) *
+					sizeof(abo->placements[0]));
+				abo->placement.num_placement--;
+			}
 			abo->placements[0].fpfn = adev->gmc.visible_vram_size >> PAGE_SHIFT;
 			abo->placements[0].lpfn = 0;
 			abo->placements[0].flags |= TTM_PL_FLAG_DESIRED;
@@ -519,7 +528,6 @@ static int amdgpu_bo_move(struct ttm_buffer_object *bo, bool evict,
 			  struct ttm_place *hop)
 {
 	struct amdgpu_device *adev;
-	struct amdgpu_bo *abo;
 	struct ttm_resource *old_mem = bo->resource;
 	int r;
 
@@ -539,7 +547,6 @@ static int amdgpu_bo_move(struct ttm_buffer_object *bo, bool evict,
 			return r;
 	}
 
-	abo = ttm_to_amdgpu_bo(bo);
 	adev = amdgpu_ttm_adev(bo->bdev);
 
 	if (!old_mem || (old_mem->mem_type == TTM_PL_SYSTEM &&
@@ -592,15 +599,6 @@ static int amdgpu_bo_move(struct ttm_buffer_object *bo, bool evict,
 		amdgpu_bo_move_notify(bo, evict, new_mem);
 		ttm_bo_move_null(bo, new_mem);
 		return 0;
-	}
-
-	if (bo->type == ttm_bo_type_device &&
-	    new_mem->mem_type == TTM_PL_VRAM &&
-	    old_mem->mem_type != TTM_PL_VRAM) {
-		/* amdgpu_bo_fault_reserve_notify will re-set this if the CPU
-		 * accesses the BO after it's moved.
-		 */
-		abo->flags &= ~AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 	}
 
 	if (adev->mman.buffer_funcs_enabled &&
@@ -1591,6 +1589,20 @@ static bool amdgpu_ttm_bo_eviction_valuable(struct ttm_buffer_object *bo,
 					     bo, keep_pid, current->pid, current->tgid);
 			return false;
 		}
+
+		/* Do not bounce in-flight CPU_ACCESS_REQUIRED BOs out of
+		 * visible BAR for another non-contiguous BAR allocation.
+		 */
+		if (adev && !amdgpu_gmc_vram_full_visible(&adev->gmc) &&
+		    place && place->mem_type == TTM_PL_VRAM &&
+		    place->lpfn &&
+		    place->lpfn <= (adev->gmc.visible_vram_size >> PAGE_SHIFT) &&
+		    !constrained_place &&
+		    (abo->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
+		    amdgpu_res_cpu_visible(adev, bo->resource) &&
+		    !dma_resv_test_signaled(bo->base.resv,
+					    DMA_RESV_USAGE_BOOKKEEP))
+			return false;
 	}
 
 	/* If bo is a KFD BO, check if the bo belongs to the current process.

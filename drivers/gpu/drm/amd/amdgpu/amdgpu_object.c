@@ -120,31 +120,58 @@ void amdgpu_bo_placement_from_domain(struct amdgpu_bo *abo, u32 domain)
 	if (domain & AMDGPU_GEM_DOMAIN_VRAM) {
 		unsigned int visible_pfn = adev->gmc.visible_vram_size >> PAGE_SHIFT;
 		int8_t mem_id = KFD_XCP_MEM_ID(adev, abo->xcp_id);
+		u32 base_fpfn, base_lpfn;
+		u32 place_flags = 0;
 
 		if (adev->gmc.mem_partitions && mem_id >= 0) {
-			places[c].fpfn = adev->gmc.mem_partitions[mem_id].range.fpfn;
+			base_fpfn = adev->gmc.mem_partitions[mem_id].range.fpfn;
 			/*
 			 * memory partition range lpfn is inclusive start + size - 1
 			 * TTM place lpfn is exclusive start + size
 			 */
-			places[c].lpfn = adev->gmc.mem_partitions[mem_id].range.lpfn + 1;
+			base_lpfn = adev->gmc.mem_partitions[mem_id].range.lpfn + 1;
 		} else {
-			places[c].fpfn = 0;
-			places[c].lpfn = 0;
+			base_fpfn = 0;
+			base_lpfn = 0;
 		}
-		places[c].mem_type = TTM_PL_VRAM;
-		places[c].flags = 0;
-
-		if (flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED)
-			places[c].lpfn = min_not_zero(places[c].lpfn, visible_pfn);
-		else
-			places[c].flags |= TTM_PL_FLAG_TOPDOWN;
 
 		if (abo->tbo.type == ttm_bo_type_kernel &&
 		    flags & AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS)
-			places[c].flags |= TTM_PL_FLAG_CONTIGUOUS;
+			place_flags |= TTM_PL_FLAG_CONTIGUOUS;
 
-		c++;
+		if (flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) {
+			places[c].fpfn = base_fpfn;
+			places[c].lpfn = min_not_zero(base_lpfn, visible_pfn);
+			places[c].mem_type = TTM_PL_VRAM;
+			places[c].flags = place_flags;
+			c++;
+		} else if (!amdgpu_gmc_vram_full_visible(&adev->gmc) &&
+			   visible_pfn && base_fpfn < visible_pfn &&
+			   (!base_lpfn || base_lpfn > visible_pfn)) {
+			/*
+			 * Mirror WDDM segment preference [invisible VRAM, BAR]:
+			 * try non-visible VRAM first so GPU-only BOs never drain
+			 * BAR clear blocks or displace CPU-accessible BOs.
+			 */
+			places[c].fpfn = visible_pfn;
+			places[c].lpfn = base_lpfn;
+			places[c].mem_type = TTM_PL_VRAM;
+			places[c].flags = place_flags | TTM_PL_FLAG_TOPDOWN;
+			c++;
+
+			places[c].fpfn = base_fpfn;
+			places[c].lpfn = visible_pfn;
+			places[c].mem_type = TTM_PL_VRAM;
+			places[c].flags = place_flags | TTM_PL_FLAG_TOPDOWN |
+					  TTM_PL_FLAG_FALLBACK;
+			c++;
+		} else {
+			places[c].fpfn = base_fpfn;
+			places[c].lpfn = base_lpfn;
+			places[c].mem_type = TTM_PL_VRAM;
+			places[c].flags = place_flags | TTM_PL_FLAG_TOPDOWN;
+			c++;
+		}
 	}
 
 	if (domain & AMDGPU_GEM_DOMAIN_DOORBELL) {
@@ -739,10 +766,6 @@ int amdgpu_bo_create(struct amdgpu_device *adev,
 	*bo_ptr = bo;
 
 	trace_amdgpu_bo_create(bo);
-
-	/* Treat CPU_ACCESS_REQUIRED only as a hint if given by UMD */
-	if (bp->type == ttm_bo_type_device)
-		bo->flags &= ~AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
 	return 0;
 
@@ -1381,7 +1404,7 @@ vm_fault_t amdgpu_bo_fault_reserve_notify(struct ttm_buffer_object *bo)
 	amdgpu_bo_placement_from_domain(abo, AMDGPU_GEM_DOMAIN_VRAM |
 					AMDGPU_GEM_DOMAIN_GTT);
 
-	/* Avoid costly evictions; only set GTT as a busy placement */
+	/* Avoid costly BAR evictions on fault; use GTT if visible VRAM is full */
 	abo->placements[0].flags |= TTM_PL_FLAG_DESIRED;
 
 	r = ttm_bo_validate(bo, &abo->placement, &ctx);

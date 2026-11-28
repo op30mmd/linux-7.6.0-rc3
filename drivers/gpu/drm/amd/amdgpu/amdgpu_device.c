@@ -4244,7 +4244,7 @@ fence_driver_init:
 	if (amdgpu_moverate >= 0)
 		max_MBps = amdgpu_moverate;
 	else
-		max_MBps = 8; /* Allow 8 MB/s. */
+		max_MBps = (adev->asic_type == CHIP_OLAND) ? 256 : 8; /* Allow 256 MB/s on Oland, 8 MB/s elsewhere. */
 	/* Get a log2 for easy divisions. */
 	adev->mm_stats.log2_max_MBps = ilog2(max(1u, max_MBps));
 

@@ -822,16 +822,19 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	}
 	case AMDGPU_INFO_VRAM_GTT: {
 		struct drm_amdgpu_info_vram_gtt vram_gtt;
-
-		vram_gtt.vram_size = adev->gmc.real_vram_size -
-			atomic64_read(&adev->vram_pin_size) -
+		u64 vram_reserved = atomic64_read(&adev->vram_pin_size) +
 			AMDGPU_VM_RESERVED_VRAM;
+		u64 vis_pinned = atomic64_read(&adev->visible_pin_size);
+		u64 gart_pinned = atomic64_read(&adev->gart_pin_size);
+
+		vram_gtt.vram_size = adev->gmc.real_vram_size > vram_reserved ?
+			adev->gmc.real_vram_size - vram_reserved : 0;
 		vram_gtt.vram_cpu_accessible_size =
-			min(adev->gmc.visible_vram_size -
-			    atomic64_read(&adev->visible_pin_size),
+			min(adev->gmc.visible_vram_size > vis_pinned ?
+			    adev->gmc.visible_vram_size - vis_pinned : 0,
 			    vram_gtt.vram_size);
 		vram_gtt.gtt_size = ttm_manager_type(&adev->mman.bdev, TTM_PL_TT)->size;
-		vram_gtt.gtt_size -= atomic64_read(&adev->gart_pin_size);
+		vram_gtt.gtt_size -= min(vram_gtt.gtt_size, gart_pinned);
 		return copy_to_user(out, &vram_gtt,
 				    min((size_t)size, sizeof(vram_gtt))) ? -EFAULT : 0;
 	}
@@ -841,12 +844,15 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 			&adev->mman.gtt_mgr.manager;
 		struct ttm_resource_manager *vram_man =
 			&adev->mman.vram_mgr.manager;
+		u64 vram_reserved = atomic64_read(&adev->vram_pin_size) +
+			AMDGPU_VM_RESERVED_VRAM;
+		u64 vis_pinned = atomic64_read(&adev->visible_pin_size);
+		u64 gart_pinned = atomic64_read(&adev->gart_pin_size);
 
 		memset(&mem, 0, sizeof(mem));
 		mem.vram.total_heap_size = adev->gmc.real_vram_size;
-		mem.vram.usable_heap_size = adev->gmc.real_vram_size -
-			atomic64_read(&adev->vram_pin_size) -
-			AMDGPU_VM_RESERVED_VRAM;
+		mem.vram.usable_heap_size = adev->gmc.real_vram_size > vram_reserved ?
+			adev->gmc.real_vram_size - vram_reserved : 0;
 		mem.vram.heap_usage = ttm_resource_manager_used(&adev->mman.vram_mgr.manager) ?
 				ttm_resource_manager_usage(vram_man) : 0;
 		mem.vram.max_allocation = mem.vram.usable_heap_size * 3 / 4;
@@ -854,8 +860,8 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		mem.cpu_accessible_vram.total_heap_size =
 			adev->gmc.visible_vram_size;
 		mem.cpu_accessible_vram.usable_heap_size =
-			min(adev->gmc.visible_vram_size -
-			    atomic64_read(&adev->visible_pin_size),
+			min(adev->gmc.visible_vram_size > vis_pinned ?
+			    adev->gmc.visible_vram_size - vis_pinned : 0,
 			    mem.vram.usable_heap_size);
 		mem.cpu_accessible_vram.heap_usage =
 			amdgpu_vram_mgr_vis_usage(&adev->mman.vram_mgr);
@@ -864,7 +870,7 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 
 		mem.gtt.total_heap_size = gtt_man->size;
 		mem.gtt.usable_heap_size = mem.gtt.total_heap_size -
-			atomic64_read(&adev->gart_pin_size);
+			min(mem.gtt.total_heap_size, gart_pinned);
 		mem.gtt.heap_usage = ttm_resource_manager_usage(gtt_man);
 		mem.gtt.max_allocation = mem.gtt.usable_heap_size * 3 / 4;
 
