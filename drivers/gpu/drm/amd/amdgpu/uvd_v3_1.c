@@ -509,6 +509,9 @@ static void uvd_v3_1_stop(struct amdgpu_device *adev)
 	WREG32(mmUVD_STATUS, 0);
 
 	uvd_v3_1_set_dcm(adev, false);
+
+	if (adev->cg_flags & AMD_CG_SUPPORT_UVD_MGCG)
+		WREG32_P(mmUVD_CGC_GATE, 0xfffb7, ~0xfffb7U);
 }
 
 static int uvd_v3_1_set_interrupt_state(struct amdgpu_device *adev,
@@ -831,6 +834,13 @@ static int uvd_v3_1_soft_reset(struct amdgpu_ip_block *ip_block)
 static int uvd_v3_1_set_clockgating_state(struct amdgpu_ip_block *ip_block,
 					  enum amd_clockgating_state state)
 {
+	struct amdgpu_device *adev = ip_block->adev;
+	bool gate = (state == AMD_CG_STATE_GATE);
+
+	if (gate && uvd_v3_1_wait_for_idle(ip_block))
+		return -EBUSY;
+
+	uvd_v3_1_enable_mgcg(adev, gate);
 	return 0;
 }
 

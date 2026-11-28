@@ -1003,6 +1003,15 @@ static void dce_v6_0_program_watermarks(struct amdgpu_device *adev,
 	WREG32(mmPRIORITY_A_CNT + amdgpu_crtc->crtc_offset, priority_a_cnt);
 	WREG32(mmPRIORITY_B_CNT + amdgpu_crtc->crtc_offset, priority_b_cnt);
 
+	/* enable display stutter for SMC memory power saving (non-DC path) */
+	tmp = RREG32(mmDPG_PIPE_STUTTER_CONTROL + amdgpu_crtc->crtc_offset);
+	if (amdgpu_crtc->base.enabled && num_heads && mode)
+		tmp |= DPG_PIPE_STUTTER_CONTROL__STUTTER_ENABLE_MASK |
+		       DPG_PIPE_STUTTER_CONTROL__STUTTER_IGNORE_FBC_MASK;
+	else
+		tmp &= ~DPG_PIPE_STUTTER_CONTROL__STUTTER_ENABLE_MASK;
+	WREG32(mmDPG_PIPE_STUTTER_CONTROL + amdgpu_crtc->crtc_offset, tmp);
+
 	/* save values for DPM */
 	amdgpu_crtc->line_time = line_time;
 
@@ -2927,7 +2936,19 @@ static void dce_v6_0_set_crtc_vline_interrupt_state(struct amdgpu_device *adev,
 						    int crtc,
 						    enum amdgpu_interrupt_state state)
 {
+	u32 interrupt_mask;
 
+	if (crtc >= adev->mode_info.num_crtc) {
+		DRM_DEBUG("invalid crtc %d\n", crtc);
+		return;
+	}
+
+	interrupt_mask = RREG32(mmINT_MASK + crtc_offsets[crtc]);
+	if (state == AMDGPU_IRQ_STATE_ENABLE)
+		interrupt_mask |= INT_MASK__VLINE_INT_MASK;
+	else
+		interrupt_mask &= ~INT_MASK__VLINE_INT_MASK;
+	WREG32(mmINT_MASK + crtc_offsets[crtc], interrupt_mask);
 }
 
 static int dce_v6_0_set_hpd_irq_state(struct amdgpu_device *adev,

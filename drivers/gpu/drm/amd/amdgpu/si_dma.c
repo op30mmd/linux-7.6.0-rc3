@@ -756,6 +756,9 @@ static int si_dma_set_powergating_state(struct amdgpu_ip_block *ip_block,
 
 	struct amdgpu_device *adev = ip_block->adev;
 
+	if (!(adev->pg_flags & AMD_PG_SUPPORT_SDMA))
+		return 0;
+
 	WREG32(mmDMA_PGFSM_WRITE,  0x00002000);
 	WREG32(mmDMA_PGFSM_CONFIG, 0x100010ff);
 
