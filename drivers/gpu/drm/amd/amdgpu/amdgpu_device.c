@@ -774,10 +774,8 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 			}
 
 			if (adev->pm.rpm_mode == AMDGPU_RUNPM_BACO ||
-			    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO) {
-				pci_d3cold_enable(adev->pdev);
+			    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)
 				pm_runtime_allow(adev->dev);
-			}
 		}
 		break;
 	case 0:
@@ -786,6 +784,16 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 	default:
 		break;
 	}
+
+	/*
+	 * BACO/BAMACO keep PCIe BIF active on the bus while the GPU core is
+	 * off ("Bus Active, Chip Off"); prevent the device or an upstream PCIe
+	 * root port (e.g. when bridge D3 is enabled by BIOS date) from
+	 * entering D3cold/D3 and cutting the link behind BACO.
+	 */
+	if (adev->pm.rpm_mode == AMDGPU_RUNPM_BACO ||
+	    adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)
+		pci_d3cold_disable(adev->pdev);
 
 no_runtime_pm:
 	if (adev->pm.rpm_mode == AMDGPU_RUNPM_NONE)
@@ -1504,6 +1512,8 @@ bool amdgpu_device_should_use_aspm(struct amdgpu_device *adev)
 		return false;
 	}
 	if (adev->flags & AMD_IS_APU)
+		return false;
+	if (adev->asic_type == CHIP_OLAND)
 		return false;
 	if (amdgpu_device_aspm_support_quirk(adev))
 		return false;
