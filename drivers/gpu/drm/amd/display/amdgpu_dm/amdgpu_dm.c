@@ -1568,8 +1568,22 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
 	struct amdgpu_device *adev = ip_block->adev;
 	struct amdgpu_display_manager *dm = &adev->dm;
 
-	if (adev->in_runpm)
+	if (adev->in_runpm) {
+		/*
+		 * Runtime resume may be triggered by atomic_commit_tail() while
+		 * holding DRM modeset locks, so skip dm_cache_state() and any
+		 * synchronous flush/poll disable that could acquire them.
+		 * Still quiesce DM HPD/ISM/DC power state before BACO cuts
+		 * display rails and PLLs.
+		 */
+		amdgpu_dm_irq_suspend(adev);
+		amdgpu_dm_ism_disable(dm);
+		scoped_guard(mutex, &dm->dc_lock)
+			amdgpu_dm_ism_force_full_power(dm);
+		dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
+		dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D3);
 		return 0;
+	}
 
 	if (amdgpu_in_reset(adev)) {
 		enum dc_status res;
@@ -1853,8 +1867,37 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 	int i, r, j;
 	struct dc_commit_streams_params commit_params = {};
 
-	if (adev->in_runpm)
+	if (adev->in_runpm) {
+		struct link_enc_cfg_context *saved_link_enc = NULL;
+
+		/*
+		 * BACO exit + ASIC init reset DCE hardware, link encoders, and
+		 * HPD registers. Re-initialize DC HW, link filters, ISM, and HPD
+		 * IRQs without taking DRM modeset locks or mutating
+		 * dm->atomic_obj.state (which an active commit may own).
+		 *
+		 * dc_set_power_state(D0) also calls dc_state_construct() on
+		 * dc->current_state, assuming an S3-style destruct/atomic
+		 * rebuild; preserve active link encoder assignments when streams
+		 * remain in dc->current_state.
+		 */
+		if (dm->dc->current_state && dm->dc->current_state->stream_count > 0)
+			saved_link_enc = kmemdup(&dm->dc->current_state->res_ctx.link_enc_cfg_ctx,
+						 sizeof(*saved_link_enc), GFP_KERNEL);
+		dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D0);
+		dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
+		if (saved_link_enc) {
+			dm->dc->current_state->res_ctx.link_enc_cfg_ctx = *saved_link_enc;
+			kfree(saved_link_enc);
+		}
+		dc_resume(dm->dc);
+		scoped_guard(mutex, &dm->dc_lock)
+			amdgpu_dm_ism_enable(dm);
+		amdgpu_dm_irq_resume_early(adev);
+		amdgpu_dm_irq_resume_late(adev);
+		amdgpu_dm_smu_write_watermarks_table(adev);
 		return 0;
+	}
 
 	if (dm->dc->caps.ips_support) {
 		if (!amdgpu_in_reset(adev))
