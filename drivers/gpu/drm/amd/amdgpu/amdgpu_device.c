@@ -5019,7 +5019,6 @@ bool amdgpu_device_should_recover_gpu(struct amdgpu_device *adev)
 		case CHIP_VERDE:
 		case CHIP_TAHITI:
 		case CHIP_PITCAIRN:
-		case CHIP_OLAND:
 		case CHIP_HAINAN:
 #endif
 #ifdef CONFIG_DRM_AMDGPU_CIK

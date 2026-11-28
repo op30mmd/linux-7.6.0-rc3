@@ -2794,7 +2794,14 @@ void amdgpu_gfx_profile_ring_begin_use(struct amdgpu_ring *ring)
 	enum PP_SMC_POWER_PROFILE profile;
 	int r;
 
-	if (amdgpu_dpm_is_overdrive_enabled(adev))
+	/*
+	 * SI PowerPlay enables od_enabled by default so legacy/Oland OC and
+	 * power-limit controls remain available, while si_set_power_profile_mode()
+	 * safely adjusts activity thresholds without disturbing OD clocks or
+	 * user-selected CUSTOM profiles.
+	 */
+	if (adev->family != AMDGPU_FAMILY_SI &&
+	    amdgpu_dpm_is_overdrive_enabled(adev))
 		return;
 
 	if (adev->gfx.num_gfx_rings)
@@ -2828,7 +2835,8 @@ void amdgpu_gfx_profile_ring_end_use(struct amdgpu_ring *ring)
 {
 	struct amdgpu_device *adev = ring->adev;
 
-	if (amdgpu_dpm_is_overdrive_enabled(adev))
+	if (adev->family != AMDGPU_FAMILY_SI &&
+	    amdgpu_dpm_is_overdrive_enabled(adev))
 		return;
 
 	if (atomic_dec_and_test(&ring->adev->gfx.total_submission_cnt))
