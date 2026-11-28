@@ -102,6 +102,18 @@ static enum drm_gpu_sched_stat amdgpu_job_timedout(struct drm_sched_job *s_job)
 		return DRM_GPU_SCHED_STAT_ENODEV;
 	}
 
+	/* Process any pending fence updates before checking completion */
+	amdgpu_fence_process(ring);
+
+	if ((s_job->s_fence && dma_fence_is_signaled(&s_job->s_fence->finished)) ||
+	    (s_job->s_fence && s_job->s_fence->parent && dma_fence_is_signaled(s_job->s_fence->parent)) ||
+	    (job->hw_fence && dma_fence_is_signaled(&job->hw_fence->base)) ||
+	    (atomic_read(&ring->fence_drv.last_seq) == READ_ONCE(ring->fence_drv.sync_seq))) {
+		dev_warn(adev->dev, "ring %s timeout, but job is already completed (seq=%u)\n",
+			 s_job->sched->name, atomic_read(&ring->fence_drv.last_seq));
+		goto exit;
+	}
+
 	/*
 	 * Do the coredump immediately after a job timeout to get a very
 	 * close dump/snapshot/representation of GPU's current error status
