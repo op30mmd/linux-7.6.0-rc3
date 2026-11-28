@@ -88,7 +88,7 @@ mark() { echo "<6>baconotice: $*" > /dev/kmsg 2>/dev/null || echo "baconotice(fa
 	: > "$KLOG" && sync -f "$KLOG" 2>/dev/null
 	while IFS= read -r ln; do
 		case "$ln" in
-			*0000:01:00.0*|*baconotice*|*amdgpu*|*smc*|*SMC*|*BACO*|*hung*task*)
+			*0000:01:00.0*|*0000:01:00.1*|*baconotice*|*amdgpu*|*smc*|*SMC*|*BACO*|*hung*task*|*Oops*|*BUG:*|*Call\ Trace*|*panic*|*PCIe*|*NMI*)
 				: ;;
 			*)	continue ;;
 		esac
@@ -216,6 +216,7 @@ tty_line "waking..."
 if ! timeout 30 sh -c "echo on > '$DEV/power/control'"; then
 	echo "E: control=on write blocked"
 fi
+mark "stage: unblanking (control=on returned)"
 if ! timeout 30 sh -c "echo 0 > '$FB'"; then
 	echo "FAIL: unblank write BLOCKED (the suspect itself)"
 fi
