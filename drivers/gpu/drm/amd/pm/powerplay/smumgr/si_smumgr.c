@@ -50,6 +50,15 @@
 #include "dce/dce_6_0_sh_mask.h"
 
 #include "bif/bif_3_0_d.h"
+#include "amd_pcie.h"
+
+#ifndef mmCC_DRM_ID_STRAPS
+#define mmCC_DRM_ID_STRAPS		0x14d4
+#endif
+
+#ifndef mmCC_BIF_BX_STRAP0
+#define mmCC_BIF_BX_STRAP0		0x14e0
+#endif
 
 /* SMC SYSCON indirect addresses and bits (amdgpu sid.h).
  * smu_6_0_sh_mask.h carries no field macros for these, so they are
@@ -311,6 +320,10 @@ static PPSMC_Result si_smc_send_msg_raw(struct pp_hwmgr *hwmgr, PPSMC_Msg msg)
 	case PPSMC_MSG_SetForcedLevels:
 	case PPSMC_MSG_DisableULV:
 	case PPSMC_MSG_SwitchToSwState:
+	case PPSMC_MSG_SwitchToMinimumPower:
+	case PPSMC_MSG_ResumeFromMinimumPower:
+	case PPSMC_MSG_SwitchToInitialState:
+	case PPSMC_MSG_ResetToDefaults:
 		usec_timeout = SI_SMC_MSG_USEC_TIMEOUT_SLOW;
 		break;
 	default:
@@ -492,6 +505,9 @@ static int si_load_smc_ucode(struct pp_hwmgr *hwmgr, uint32_t limit)
 		return ret;
 
 	hwmgr->is_kicker = info.is_kicker;
+	if (info.is_kicker)
+		cgs_write_register(hwmgr->device, mmCC_DRM_ID_STRAPS,
+			(cgs_read_register(hwmgr->device, mmCC_DRM_ID_STRAPS) & ~0x100U) | 0x100U);
 	hwmgr->smu_version = info.version;
 	ucode_start_address = info.ucode_start_address;
 	ucode_size = info.image_size;
@@ -1872,7 +1888,9 @@ static int si_populate_ulv_state(struct pp_hwmgr *hwmgr,
 {
 	struct si_hwmgr *data = hwmgr->backend;
 	struct si_ulv_param *ulv = &data->ulv;
-	uint32_t sclk_in_sr = 1350; /* ??? */
+	uint32_t sclk_in_sr = (hwmgr->display_config &&
+			       hwmgr->display_config->min_core_set_clock_in_sr) ?
+			      hwmgr->display_config->min_core_set_clock_in_sr : 1350;
 	int ret;
 
 	ret = si_convert_power_level_to_smc(hwmgr, &ulv->pl,
@@ -1937,7 +1955,6 @@ static int si_init_smc_table(struct pp_hwmgr *hwmgr)
 	SISLANDS_SMC_STATETABLE  *table = &smu_data->smc_statetable;
 	int ret;
 	uint32_t lane_width;
-	uint32_t vr_hot_gpio;
 
 	if (!hwmgr->boot_ps)
 		return -EINVAL;
@@ -1992,11 +2009,17 @@ static int si_init_smc_table(struct pp_hwmgr *hwmgr)
 		table->extraFlags |= PPSMC_EXTRAFLAGS_AC2DC_GPIO5_POLARITY_HIGH;
 
 	if (phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
-			    PHM_PlatformCaps_VRHotGPIOConfigurable)) {
-		table->systemFlags |= PPSMC_SYSTEMFLAG_REGULATOR_HOT_PROG_GPIO;
-		vr_hot_gpio = data->backbias_response_time;
-		si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_vr_hot_gpio,
-					   vr_hot_gpio);
+			    PHM_PlatformCaps_RegulatorHot)) {
+		if (data->vr_hot_gpio_valid) {
+			table->systemFlags |= PPSMC_SYSTEMFLAG_REGULATOR_HOT_PROG_GPIO;
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_vr_hot_gpio,
+						   data->vr_hot_gpio);
+		} else if (phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
+					    PHM_PlatformCaps_VRHotGPIOConfigurable)) {
+			table->systemFlags |= PPSMC_SYSTEMFLAG_REGULATOR_HOT_PROG_GPIO;
+			si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_vr_hot_gpio,
+						   data->backbias_response_time);
+		}
 	}
 
 	ret = si_populate_smc_initial_state(hwmgr, boot_state, table);
@@ -2256,7 +2279,9 @@ static int si_populate_sq_ramping_values(struct pp_hwmgr *hwmgr,
 {
 	struct si_hwmgr *data = hwmgr->backend;
 	uint32_t sq_power_throttle, sq_power_throttle2;
-	bool enable_sq_ramping = data->enable_sq_ramping;
+	bool enable_sq_ramping = data->enable_sq_ramping &&
+		phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
+				PHM_PlatformCaps_SQRamping);
 	int i;
 
 	if (state->performance_level_count == 0)
@@ -2597,7 +2622,9 @@ static int si_convert_power_state_to_smc(struct pp_hwmgr *hwmgr,
 	struct si_hwmgr *data = hwmgr->backend;
 	int i, ret;
 	uint32_t threshold;
-	uint32_t sclk_in_sr = 1350; /* ??? */
+	uint32_t sclk_in_sr = (hwmgr->display_config &&
+			       hwmgr->display_config->min_core_set_clock_in_sr) ?
+			      hwmgr->display_config->min_core_set_clock_in_sr : 1350;
 
 	if (state->performance_level_count > SI_MAX_HARDWARE_POWERLEVELS)
 		return -EINVAL;
@@ -2729,6 +2756,34 @@ int si_smc_upload_ulv_state(struct pp_hwmgr *hwmgr)
 	return ret;
 }
 
+int si_smc_upload_baco_state(struct pp_hwmgr *hwmgr)
+{
+	struct si_hwmgr *data = hwmgr->backend;
+	struct si_smumgr *smu_data = hwmgr->smu_backend;
+	SISLANDS_SMC_STATETABLE *table = &smu_data->smc_statetable;
+	uint32_t addr = smu_data->state_table_start +
+			offsetof(SISLANDS_SMC_STATETABLE, initialState);
+	int ret;
+
+	if (!data || !smu_data || smu_data->state_table_start == 0)
+		return -EINVAL;
+
+	if (data->baco_ps.performance_level_count == 0)
+		return -EINVAL;
+
+	memset(&table->initialState, 0, sizeof(table->initialState));
+	ret = si_populate_smc_initial_state(hwmgr, &data->baco_ps, table);
+	if (ret)
+		return ret;
+
+	table->initialState.flags &= ~PPSMC_SWSTATE_FLAG_DC;
+
+	return si_smc_copy_bytes(hwmgr, addr,
+				 (const uint8_t *)&table->initialState,
+				 sizeof(table->initialState),
+				 smu_data->sram_end);
+}
+
 int si_smc_upload_smc_data(struct pp_hwmgr *hwmgr)
 {
 	const struct amd_pp_display_configuration *cfg = hwmgr->display_config;
@@ -2807,6 +2862,12 @@ void si_smc_program_response_times(struct pp_hwmgr *hwmgr)
 	si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_delay_acpi,  acpi_dly);
 	si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_mclk_chg_timeout, vbi_dly);
 	si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_mc_block_delay, 0xAA);
+
+	if (phm_cap_enabled(hwmgr->platform_descriptor.platformCaps,
+			    PHM_PlatformCaps_RegulatorHot) && data->vr_hot_gpio_valid) {
+		si_smc_write_soft_register(hwmgr, SI_SMC_SOFT_REGISTER_vr_hot_gpio,
+					   data->vr_hot_gpio);
+	}
 }
 
 /* ---- TDP limits (Oland OD TDP lives here) ---- */
@@ -2905,7 +2966,7 @@ int si_smc_populate_smc_tdp_limits(struct pp_hwmgr *hwmgr)
 		if (ret)
 			return ret;
 
-		if (data->enable_ppm && ppm) {
+		if (data->enable_ppm && ppm && smu_data->papm_cfg_table_start) {
 			papm_parm = &smu_data->papm_parm;
 			memset(papm_parm, 0, sizeof(PP_SIslands_PAPMParameters));
 			papm_parm->NearTDPLimitTherm = cpu_to_be32(ppm->dgpu_tdp);
@@ -2931,6 +2992,9 @@ int si_smc_populate_smc_tdp_limits_2(struct pp_hwmgr *hwmgr)
 	struct si_hwmgr *data = hwmgr->backend;
 	struct si_smumgr *smu_data = hwmgr->smu_backend;
 
+	if (!data || !smu_data || smu_data->state_table_start == 0)
+		return 0;
+
 	if (data->enable_power_containment) {
 		SISLANDS_SMC_STATETABLE *smc_table = &smu_data->smc_statetable;
 		int ret;
@@ -2944,6 +3008,17 @@ int si_smc_populate_smc_tdp_limits_2(struct pp_hwmgr *hwmgr)
 					smu_data->sram_end);
 		if (ret)
 			return ret;
+
+		if (data->enable_ppm && smu_data->papm_cfg_table_start) {
+			ret = si_smc_copy_bytes(hwmgr,
+						(smu_data->papm_cfg_table_start +
+						 offsetof(PP_SIslands_PAPMParameters, NearTDPLimitPAPM)),
+						(uint8_t *)(&(smu_data->papm_parm.NearTDPLimitPAPM)),
+						sizeof(uint32_t),
+						smu_data->sram_end);
+			if (ret)
+				return ret;
+		}
 	}
 
 	return 0;
@@ -2953,6 +3028,7 @@ int si_smc_populate_smc_tdp_limits_2(struct pp_hwmgr *hwmgr)
 
 int si_smc_initialize_smc_dte_tables(struct pp_hwmgr *hwmgr)
 {
+	struct amdgpu_device *adev = hwmgr->adev;
 	struct si_hwmgr *data = hwmgr->backend;
 	struct si_smumgr *smu_data = hwmgr->smu_backend;
 	int ret = 0;
@@ -2961,6 +3037,7 @@ int si_smc_initialize_smc_dte_tables(struct pp_hwmgr *hwmgr)
 	uint32_t table_size;
 	uint8_t tdep_count;
 	uint32_t i;
+	uint32_t bx_strap;
 
 	if (data->enable_dte == false)
 		return 0;
@@ -2988,6 +3065,16 @@ int si_smc_initialize_smc_dte_tables(struct pp_hwmgr *hwmgr)
 	dte_tables->MaxT = cpu_to_be32(dte_data->max_t);
 	dte_tables->WindowSize = dte_data->window_size;
 	dte_tables->temp_select = dte_data->temp_select;
+
+	bx_strap = cgs_read_register(hwmgr->device, mmCC_BIF_BX_STRAP0);
+	if ((bx_strap & 0x80000000) ||
+	    (adev->pm.pcie_gen_mask & CAIL_PCIE_LINK_SPEED_SUPPORT_GEN3)) {
+		dte_tables->temp_select = 0;
+		dev_info(adev->dev,
+			 "si: DTE temp_select forced to 0 (bx_strap=0x%08x, pcie_gen_mask=0x%x)\n",
+			 bx_strap, adev->pm.pcie_gen_mask);
+	}
+
 	dte_tables->DTE_mode = dte_data->dte_mode;
 	dte_tables->Tthreshold = cpu_to_be32(dte_data->t_threshold);
 
@@ -3770,8 +3857,7 @@ static int si_thermal_setup_fan_table(struct pp_hwmgr *hwmgr)
 	hwmgr->thermal_controller.advanceFanControlParameters.usPWMMed = pwm_med;
 	hwmgr->thermal_controller.advanceFanControlParameters.usPWMHigh = pwm_high;
 
-	tmp64 = (uint64_t)pwm_min * duty100;
-	do_div(tmp64, 10000);
+	tmp64 = DIV_ROUND_CLOSEST_ULL((uint64_t)pwm_min * duty100, 10000);
 	fdo_min = (uint16_t)tmp64;
 
 	t_diff1 = t_med - t_min;

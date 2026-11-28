@@ -26,5 +26,7 @@
 #include "hwmgr.h"
 
 int si_initialize_powertune_defaults(struct pp_hwmgr *hwmgr);
+uint16_t si_adjust_near_tdp_limit(struct amdgpu_device *adev,
+				  uint16_t near_tdp_limit);
 
 #endif

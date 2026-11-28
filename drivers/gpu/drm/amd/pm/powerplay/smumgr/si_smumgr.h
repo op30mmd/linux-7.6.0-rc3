@@ -133,6 +133,7 @@ int si_smc_upload_mc_reg_table(struct pp_hwmgr *hwmgr,
 int si_smc_upload_sw_state(struct pp_hwmgr *hwmgr,
 			   const struct si_power_state *new_state);
 int si_smc_upload_ulv_state(struct pp_hwmgr *hwmgr);
+int si_smc_upload_baco_state(struct pp_hwmgr *hwmgr);
 int si_smc_upload_smc_data(struct pp_hwmgr *hwmgr);
 int si_smc_program_memory_timing_parameters(struct pp_hwmgr *hwmgr,
 					    const struct si_power_state *new_state);

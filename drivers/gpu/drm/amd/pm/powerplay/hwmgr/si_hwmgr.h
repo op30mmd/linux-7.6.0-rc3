@@ -75,8 +75,8 @@ void si_smc_lock_fini(struct pp_hwmgr *hwmgr);
 #define SI_ULVVOLTAGECHANGEDELAY_DFLT	1687
 #define SI_CGULVPARAMETER_DFLT		0x00040200
 #define SI_CGULVCONTROL_DFLT		0x1f007550
-#define SI_VRC_DFLT			0x00C000B3
-#define SI_ASI_DFLT			10000		/* SI_ASI_DFLT (10 ms) */
+#define SI_VRC_DFLT			0x00C002B3
+#define SI_ASI_DFLT			1000		/* SI_ASI_DFLT (1 ms, matches Windows PP_ActivitySamplingInterval) */
 #define SI_HASI_DFLT			400000		/* CYPRESS_HASI_DFLT (400 ms) */
 #define SI_DEFAULT_VCLK_FREQ		53300		/* 10 kHz */
 #define SI_DEFAULT_DCLK_FREQ		40000		/* 10 kHz */
@@ -402,6 +402,8 @@ struct si_hwmgr {
 	struct si_leakage_voltage leakage_voltage;
 	uint16_t mvdd_bootup_value;
 	struct si_ulv_param ulv;
+	struct si_power_state baco_ps;
+	uint8_t mc_stutter_saved_mask;
 	uint32_t max_cu;
 	/* pcie gen */
 	enum si_pcie_gen force_pcie_gen;
@@ -447,6 +449,8 @@ struct si_hwmgr {
 	/* legacy adev->pm.dpm.* scalars that PowerPlay has no slot for */
 	uint32_t voltage_response_time;
 	uint32_t backbias_response_time;
+	uint8_t vr_hot_gpio;
+	bool vr_hot_gpio_valid;
 	uint32_t tdp_od_limit;	/* percent, legacy adev->pm.dpm.tdp_od_limit */
 	bool power_control;	/* legacy adev->pm.dpm.power_control */
 	/* legacy adev->pm.dpm.vce_states[] clock lookups happen in
@@ -479,6 +483,8 @@ struct si_hwmgr {
 	/* pp_dpm_* level mask while in manual mode, 0 = all levels */
 	uint32_t manual_level_mask;
 
+	uint32_t stable_pstate_sclk_dpm_percentage;
+
 	/* DPM level window the SMC was last told about: the
 	 * PPSMC_MSG_SetEnabledLevels count and the PPSMC_MSG_SetForcedLevels
 	 * flag. Both messages move the memory controller's arbiter set, so a
@@ -510,9 +516,11 @@ struct si_hwmgr {
 	 * hwmgr back-pointer feeds si_rreg from timer context.
 	 */
 	struct pp_hwmgr *hwmgr;
+	struct mutex busy_lock;
 	struct hrtimer busy_timer;
 	uint32_t busy_ewma;
 	uint32_t mem_busy_ewma;
+	unsigned long busy_last_read_jiffies;
 	bool busy_running;
 	/* Thermal interrupt source registered with amdgpu_irq_add_id() */
 	struct amdgpu_irq_src thermal_irq;
@@ -581,6 +589,9 @@ struct si_hwmgr {
 
 int si_init_function_pointers(struct pp_hwmgr *hwmgr);
 int si_initialize_powertune_defaults(struct pp_hwmgr *hwmgr);
+uint16_t si_adjust_near_tdp_limit(struct amdgpu_device *adev,
+				  uint16_t near_tdp_limit);
+int si_switch_to_initial_state(struct pp_hwmgr *hwmgr);
 
 /* shared with si_smumgr.c */
 enum si_pcie_gen si_gen_pcie_gen_support(uint32_t sys_mask,
