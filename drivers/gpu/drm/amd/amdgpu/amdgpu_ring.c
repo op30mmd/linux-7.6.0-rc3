@@ -975,8 +975,10 @@ void amdgpu_multi_ring_reset_helper_begin(const u32 ring_type_mask,
 			continue;
 
 		/* Don't accept new submissions on the ring. */
-		if (amdgpu_ring_sched_ready(ring) && !drm_sched_is_stopped(&ring->sched))
+		if (amdgpu_ring_sched_ready(ring) && !drm_sched_is_stopped(&ring->sched)) {
 			drm_sched_wqueue_stop(&ring->sched);
+			drm_sched_suspend_timeout(&ring->sched);
+		}
 
 		/*
 		 * Clear the preempt condition to stop the ring
@@ -1117,6 +1119,7 @@ int amdgpu_multi_ring_reset_helper_end(const u32 ring_type_mask,
 		if (!amdgpu_ring_sched_ready(ring))
 			continue;
 
+		drm_sched_resume_timeout(&ring->sched, ring->sched.timeout);
 		drm_sched_wqueue_start(&ring->sched);
 	}
 
