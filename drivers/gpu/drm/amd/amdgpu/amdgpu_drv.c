@@ -2999,13 +2999,19 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
 		/* nothing to do */
 	} else if ((adev->pm.rpm_mode == AMDGPU_RUNPM_BACO) ||
 			(adev->pm.rpm_mode == AMDGPU_RUNPM_BAMACO)) {
-		pci_clear_master(pdev);
 		amdgpu_device_cache_pci_state(pdev);
+		pci_clear_master(pdev);
 		dev_info(&pdev->dev, "runtime suspend: entering BACO\n");
 		ret = amdgpu_device_baco_enter(adev);
-		if (ret)
+		if (ret) {
 			dev_err(&pdev->dev, "runtime suspend: BACO failed: %d\n",
 				ret);
+			amdgpu_device_load_pci_state(pdev);
+			pci_set_master(pdev);
+			amdgpu_device_resume(drm_dev, false);
+			adev->in_runpm = false;
+			return -EBUSY;
+		}
 	}
 
 	dev_dbg(&pdev->dev, "asic/device is runtime suspended\n");
@@ -3071,6 +3077,7 @@ static int amdgpu_pmops_runtime_resume(struct device *dev)
 	if (ret) {
 		if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX)
 			pci_disable_device(pdev);
+		adev->in_runpm = false;
 		return ret;
 	}
 
